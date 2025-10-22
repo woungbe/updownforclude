@@ -1,0 +1,26 @@
+# Git에서 제외할 파일들
+.env
+*.exe
+*.dll
+*.so
+*.dylib
+
+# 테스트 파일
+*.test
+*.out
+
+# Go 작업 공간 파일
+go.work
+go.work.sum
+
+# IDE 설정
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 빌드 결과물
+bin/
+build/
+dist/
