@@ -36,19 +36,40 @@ type OrderParams struct {
 	Symbol       string
 	PositionSide string  // "LONG" (롱 포지션), "SHORT" (숏 포지션) - Hedge Mode 전용
 	Side         string  // "BUY" or "SELL"
+	Type         string  // "STOP_MARKET" or "TAKE_PROFIT_MARKET"
 	Quantity     float64
-	Price        float64 // 옵션: 지정가 주문시
 	StopPrice    float64 // 옵션: 스탑 주문시
-	ReduceOnly   bool
+	ClosePosition bool
+	WorkingType string
+	ReduceOnly bool
 }
 
 type TPSLParams struct {
 	Symbol       string
 	PositionSide string  // "LONG" (롱 포지션), "SHORT" (숏 포지션) - Hedge Mode 전용
 	Side         string  // "BUY" or "SELL"
+	Type         string  // "STOP_MARKET" or "TAKE_PROFIT_MARKET"
 	StopPrice    float64
-	Price        float64 // 옵션: 지정가 스탑시
-	Quantity     float64
+	ClosePosition bool
+	WorkingType string
+}
+
+// OpenOrder 미체결 주문 정보
+type OpenOrder struct {
+	OrderID       string  `json:"orderId"`
+	Symbol        string  `json:"symbol"`
+	Status        string  `json:"status"`
+	Side          string  `json:"side"`
+	PositionSide  string  `json:"positionSide"`
+	Type          string  `json:"type"`
+	StopPrice     float64 `json:"stopPrice,string"`
+	Price         float64 `json:"price,string"`
+	OrigQty       float64 `json:"origQty,string"`
+	ClosePosition bool    `json:"closePosition"`
+	ReduceOnly    bool    `json:"reduceOnly"`
+	WorkingType   string  `json:"workingType"`
+	Time          int64   `json:"time"`
+	UpdateTime    int64   `json:"updateTime"`
 }
 
 // NewBinanceFuturesAPI 새로운 API 클라이언트 생성
@@ -235,6 +256,7 @@ func (b *BinanceFuturesAPI) MarketOrder(params OrderParams) (map[string]interfac
 	urlParams.Set("quantity", strconv.FormatFloat(params.Quantity, 'f', -1, 64))
 	urlParams.Set("positionSide", params.PositionSide)
 
+	// ReduceOnly가 true일 경우 추가
 	if params.ReduceOnly {
 		urlParams.Set("reduceOnly", "true")
 	}
@@ -262,14 +284,17 @@ func (b *BinanceFuturesAPI) StopMarketOrder(params OrderParams) (map[string]inte
 	urlParams := url.Values{}
 	urlParams.Set("symbol", params.Symbol)
 	urlParams.Set("side", params.Side)
-	urlParams.Set("type", "STOP_MARKET")
+	urlParams.Set("positionSide", params.PositionSide)
+	urlParams.Set("type", params.Type) // STOP_MARKET 또는 TAKE_PROFIT_MARKET
 	urlParams.Set("stopPrice", strconv.FormatFloat(params.StopPrice, 'f', -1, 64))
 	urlParams.Set("quantity", strconv.FormatFloat(params.Quantity, 'f', -1, 64))
-	urlParams.Set("positionSide", params.PositionSide)
+	urlParams.Set("closePosition", strconv.FormatBool(params.ClosePosition))
+	urlParams.Set("workingType", params.WorkingType)
+	
 
-	if params.ReduceOnly {
-		urlParams.Set("reduceOnly", "true")
-	}
+	// if params.ReduceOnly {
+	// 	urlParams.Set("reduceOnly", "true")
+	// }
 
 	body, err := b.doRequest("POST", "/fapi/v1/order", urlParams, true)
 	if err != nil {
@@ -294,16 +319,11 @@ func (b *BinanceFuturesAPI) SetTPSL(params TPSLParams) (map[string]interface{}, 
 	urlParams := url.Values{}
 	urlParams.Set("symbol", params.Symbol)
 	urlParams.Set("side", params.Side)
-	urlParams.Set("type", "TAKE_PROFIT_MARKET")
+	urlParams.Set("type", params.Type)
 	urlParams.Set("stopPrice", strconv.FormatFloat(params.StopPrice, 'f', -1, 64))
-	urlParams.Set("quantity", strconv.FormatFloat(params.Quantity, 'f', -1, 64))
-	urlParams.Set("reduceOnly", "true")
+	urlParams.Set("closePosition", strconv.FormatBool(params.ClosePosition))
+	urlParams.Set("workingType", params.WorkingType)
 	urlParams.Set("positionSide", params.PositionSide)
-
-	if params.Price > 0 {
-		urlParams.Set("type", "TAKE_PROFIT")
-		urlParams.Set("price", strconv.FormatFloat(params.Price, 'f', -1, 64))
-	}
 
 	body, err := b.doRequest("POST", "/fapi/v1/order", urlParams, true)
 	if err != nil {
@@ -316,4 +336,31 @@ func (b *BinanceFuturesAPI) SetTPSL(params TPSLParams) (map[string]interface{}, 
 	}
 
 	return result, nil
+}
+
+// GetOpenOrders 심볼의 모든 미체결 주문 조회
+func (b *BinanceFuturesAPI) GetOpenOrders(symbol string) ([]OpenOrder, error) {
+	params := url.Values{}
+	params.Set("symbol", symbol)
+
+	body, err := b.doRequest("GET", "/fapi/v1/openOrders", params, true)
+	if err != nil {
+		return nil, err
+	}
+
+	var orders []OpenOrder
+	if err := json.Unmarshal(body, &orders); err != nil {
+		return nil, err
+	}
+
+	return orders, nil
+}
+
+// CancelAllOpenOrders 심볼의 모든 미체결 주문 취소
+func (b *BinanceFuturesAPI) CancelAllOpenOrders(symbol string) error {
+	params := url.Values{}
+	params.Set("symbol", symbol)
+
+	_, err := b.doRequest("DELETE", "/fapi/v1/allOpenOrders", params, true)
+	return err
 }

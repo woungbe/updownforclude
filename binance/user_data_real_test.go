@@ -269,7 +269,7 @@ func TestRealGetOpenOrders(t *testing.T) {
 	} else {
 		for i, order := range orders {
 			t.Logf("   🎯 Order %d:", i+1)
-			t.Logf("      ID: %d", order.OrderId)
+			t.Logf("      ID: %d", order.OrderID)
 			t.Logf("      Type: %s | Side: %s", order.Type, order.Side)
 			t.Logf("      Position Side: %s", order.PositionSide)
 			t.Logf("      Price: %.4f | Qty: %.8f", order.Price, order.OrigQty)
@@ -325,36 +325,6 @@ func TestRealGetSymbolLeverage(t *testing.T) {
 	t.Logf("✅ 레버리지 조회 성공:")
 	t.Logf("   Symbol: %s", leverage.Symbol)
 	t.Logf("   Leverage: %dx", leverage.Leverage)
-}
-
-// TestRealGetAccountInfo 계정 정보 조회 테스트
-func TestRealGetAccountInfo(t *testing.T) {
-	api := getRealTestAPI(t)
-	
-	t.Log("👤 계정 정보 조회")
-	
-	account, err := api.GetAccountInfo()
-	if err != nil {
-		t.Fatalf("❌ 계정 정보 조회 실패: %v", err)
-	}
-	
-	t.Log("✅ 계정 정보 조회 성공:")
-	
-	if totalWallet, ok := account["totalWalletBalance"]; ok {
-		t.Logf("   Total Wallet Balance: %v USDT", totalWallet)
-	}
-	
-	if totalUnPnl, ok := account["totalUnrealizedProfit"]; ok {
-		t.Logf("   Total Unrealized PnL: %v USDT", totalUnPnl)
-	}
-	
-	if totalMargin, ok := account["totalMarginBalance"]; ok {
-		t.Logf("   Total Margin Balance: %v USDT", totalMargin)
-	}
-	
-	if availableBalance, ok := account["availableBalance"]; ok {
-		t.Logf("   Available Balance: %v USDT", availableBalance)
-	}
 }
 
 // TestRealCompleteUserDataFlow 전체 유저 데이터 플로우 테스트

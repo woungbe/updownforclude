@@ -196,21 +196,22 @@ func TestMarketOrder(t *testing.T) {
 		{
 			name: "시장가 매수 주문",
 			params: OrderParams{
-				Symbol:   "XRPUSDT",
-				Side:     "BUY",
-				Quantity: 0.001,
+				Symbol:       "XRPUSDT",
+				PositionSide: "LONG",
+				Side:         "BUY",
+				Quantity:     0.001,
 			},
 			wantSymbol: "XRPUSDT",
 			wantSide:   "BUY",
 			wantType:   "MARKET",
 		},
 		{
-			name: "시장가 매도 주문 (ReduceOnly)",
+			name: "시장가 매도 주문 (SHORT)",
 			params: OrderParams{
-				Symbol:     "ETHUSDT",
-				Side:       "SELL",
-				Quantity:   0.01,
-				ReduceOnly: true,
+				Symbol:       "ETHUSDT",
+				PositionSide: "SHORT",
+				Side:         "SELL",
+				Quantity:     0.01,
 			},
 			wantSymbol: "ETHUSDT",
 			wantSide:   "SELL",
@@ -237,7 +238,6 @@ func TestMarketOrder(t *testing.T) {
 				side := r.Form.Get("side")
 				orderType := r.Form.Get("type")
 				quantity := r.Form.Get("quantity")
-				reduceOnly := r.Form.Get("reduceOnly")
 				
 				if symbol != tt.wantSymbol {
 					t.Errorf("Expected symbol %s, got %s", tt.wantSymbol, symbol)
@@ -255,8 +255,9 @@ func TestMarketOrder(t *testing.T) {
 					t.Error("Expected quantity to be present")
 				}
 				
-				if tt.params.ReduceOnly && reduceOnly != "true" {
-					t.Error("Expected reduceOnly to be true")
+				positionSide := r.Form.Get("positionSide")
+				if positionSide == "" {
+					t.Error("Expected positionSide to be present")
 				}
 				
 				// Mock 응답
@@ -316,11 +317,14 @@ func TestStopMarketOrder(t *testing.T) {
 		{
 			name: "스탑 마켓 매도 주문",
 			params: OrderParams{
-				Symbol:     "XRPUSDT",
-				Side:       "SELL",
-				Quantity:   0.001,
-				StopPrice:  48000.0,
-				ReduceOnly: true,
+				Symbol:        "XRPUSDT",
+				PositionSide:  "LONG",
+				Side:          "SELL",
+				Type:          "STOP_MARKET",
+				Quantity:      0.001,
+				StopPrice:     48000.0,
+				ClosePosition: true,
+				WorkingType:   "MARK_PRICE",
 			},
 			wantSymbol:    "XRPUSDT",
 			wantSide:      "SELL",
@@ -330,10 +334,14 @@ func TestStopMarketOrder(t *testing.T) {
 		{
 			name: "스탑 마켓 매수 주문",
 			params: OrderParams{
-				Symbol:    "ETHUSDT",
-				Side:      "BUY",
-				Quantity:  0.01,
-				StopPrice: 3200.0,
+				Symbol:        "ETHUSDT",
+				PositionSide:  "SHORT",
+				Side:          "BUY",
+				Type:          "STOP_MARKET",
+				Quantity:      0.01,
+				StopPrice:     3200.0,
+				ClosePosition: true,
+				WorkingType:   "MARK_PRICE",
 			},
 			wantSymbol:    "ETHUSDT",
 			wantSide:      "BUY",
@@ -353,7 +361,6 @@ func TestStopMarketOrder(t *testing.T) {
 				orderType := r.Form.Get("type")
 				stopPrice := r.Form.Get("stopPrice")
 				quantity := r.Form.Get("quantity")
-				reduceOnly := r.Form.Get("reduceOnly")
 				
 				if symbol != tt.wantSymbol {
 					t.Errorf("Expected symbol %s, got %s", tt.wantSymbol, symbol)
@@ -375,8 +382,9 @@ func TestStopMarketOrder(t *testing.T) {
 					t.Error("Expected quantity to be present")
 				}
 				
-				if tt.params.ReduceOnly && reduceOnly != "true" {
-					t.Error("Expected reduceOnly to be true")
+				positionSide := r.Form.Get("positionSide")
+				if positionSide == "" {
+					t.Error("Expected positionSide to be present")
 				}
 				
 				// Mock 응답
@@ -430,12 +438,15 @@ func TestSetTPSL(t *testing.T) {
 		wantPrice     string
 	}{
 		{
-			name: "TP 마켓 주문 (가격 미지정)",
+			name: "TP 마켓 주문 (LONG 포지션)",
 			params: TPSLParams{
-				Symbol:    "XRPUSDT",
-				Side:      "SELL",
-				StopPrice: 51000.0,
-				Quantity:  0.001,
+				Symbol:        "XRPUSDT",
+				PositionSide:  "LONG",
+				Side:          "SELL",
+				Type:          "TAKE_PROFIT_MARKET",
+				StopPrice:     51000.0,
+				ClosePosition: true,
+				WorkingType:   "MARK_PRICE",
 			},
 			wantSymbol:    "XRPUSDT",
 			wantSide:      "SELL",
@@ -444,19 +455,21 @@ func TestSetTPSL(t *testing.T) {
 			wantPrice:     "",
 		},
 		{
-			name: "TP 지정가 주문 (가격 지정)",
+			name: "TP 마켓 주문 (SHORT 포지션)",
 			params: TPSLParams{
-				Symbol:    "ETHUSDT",
-				Side:      "BUY",
-				StopPrice: 2900.0,
-				Price:     2890.0,
-				Quantity:  0.01,
+				Symbol:        "ETHUSDT",
+				PositionSide:  "SHORT",
+				Side:          "BUY",
+				Type:          "TAKE_PROFIT_MARKET",
+				StopPrice:     2900.0,
+				ClosePosition: true,
+				WorkingType:   "MARK_PRICE",
 			},
 			wantSymbol:    "ETHUSDT",
 			wantSide:      "BUY",
-			wantType:      "TAKE_PROFIT",
+			wantType:      "TAKE_PROFIT_MARKET",
 			wantStopPrice: "2900",
-			wantPrice:     "2890",
+			wantPrice:     "",
 		},
 	}
 	
@@ -471,8 +484,6 @@ func TestSetTPSL(t *testing.T) {
 				orderType := r.Form.Get("type")
 				stopPrice := r.Form.Get("stopPrice")
 				price := r.Form.Get("price")
-				quantity := r.Form.Get("quantity")
-				reduceOnly := r.Form.Get("reduceOnly")
 				
 				if symbol != tt.wantSymbol {
 					t.Errorf("Expected symbol %s, got %s", tt.wantSymbol, symbol)
@@ -494,12 +505,14 @@ func TestSetTPSL(t *testing.T) {
 					t.Errorf("Expected price %s, got %s", tt.wantPrice, price)
 				}
 				
-				if quantity == "" {
-					t.Error("Expected quantity to be present")
+				positionSide := r.Form.Get("positionSide")
+				if positionSide == "" {
+					t.Error("Expected positionSide to be present")
 				}
 				
-				if reduceOnly != "true" {
-					t.Error("Expected reduceOnly to be true")
+				closePosition := r.Form.Get("closePosition")
+				if closePosition != "true" {
+					t.Error("Expected closePosition to be true")
 				}
 				
 				// Mock 응답
@@ -510,7 +523,6 @@ func TestSetTPSL(t *testing.T) {
 					"type":      orderType,
 					"status":    "NEW",
 					"stopPrice": stopPrice,
-					"origQty":   quantity,
 				}
 				
 				if price != "" {

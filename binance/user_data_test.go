@@ -140,19 +140,6 @@ func TestGetSymbolLeverage(t *testing.T) {
 	fmt.Println("SymbolLeverage:", symbolLeverage)
 }
 
-func TestGetAccountInfo(t *testing.T) {
-	config, err := config.LoadConfig()
-	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
-	}
-	api := NewBinanceFuturesAPI(config.BinanceAPIKey, config.BinanceAPISecret, config.BinanceTestnet)
-	accountInfo, err := api.GetAccountInfo()
-	if err != nil {
-		t.Fatalf("GetAccountInfo failed: %v", err)
-	}
-	fmt.Println("AccountInfo:", accountInfo)
-}
-
 
 // 미체결 주문하기 테스트 
 

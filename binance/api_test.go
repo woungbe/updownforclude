@@ -207,21 +207,22 @@ func TestOrderParamsValidation(t *testing.T) {
 		{
 			name: "유효한 스탑 주문",
 			params: OrderParams{
-				Symbol:     "BTCUSDT",
-				Side:       "SELL",
-				Quantity:   0.001,
-				StopPrice:  50000.0,
-				ReduceOnly: true,
+				Symbol:       "BTCUSDT",
+				PositionSide: "LONG",
+				Side:         "SELL",
+				Type:         "STOP_MARKET",
+				Quantity:     0.001,
+				StopPrice:    50000.0,
 			},
 			valid: true,
 		},
 		{
-			name: "유효한 지정가 주문",
+			name: "유효한 시장가 매도 주문",
 			params: OrderParams{
-				Symbol:   "ETHUSDT",
-				Side:     "BUY",
-				Quantity: 0.01,
-				Price:    3000.0,
+				Symbol:       "ETHUSDT",
+				PositionSide: "SHORT",
+				Side:         "SELL",
+				Quantity:     0.01,
 			},
 			valid: true,
 		},
@@ -253,31 +254,39 @@ func TestTPSLParamsValidation(t *testing.T) {
 		{
 			name: "유효한 TP 주문",
 			params: TPSLParams{
-				Symbol:    "BTCUSDT",
-				Side:      "SELL",
-				StopPrice: 51000.0,
-				Quantity:  0.001,
+				Symbol:        "BTCUSDT",
+				PositionSide:  "LONG",
+				Side:          "SELL",
+				Type:          "TAKE_PROFIT_MARKET",
+				StopPrice:     51000.0,
+				ClosePosition: true,
+				WorkingType:   "MARK_PRICE",
 			},
 			valid: true,
 		},
 		{
 			name: "유효한 SL 주문",
 			params: TPSLParams{
-				Symbol:    "BTCUSDT",
-				Side:      "SELL",
-				StopPrice: 48000.0,
-				Quantity:  0.001,
+				Symbol:        "BTCUSDT",
+				PositionSide:  "LONG",
+				Side:          "SELL",
+				Type:          "STOP_MARKET",
+				StopPrice:     48000.0,
+				ClosePosition: true,
+				WorkingType:   "MARK_PRICE",
 			},
 			valid: true,
 		},
 		{
-			name: "지정가 포함 TP 주문",
+			name: "SHORT 포지션 TP 주문",
 			params: TPSLParams{
-				Symbol:    "ETHUSDT",
-				Side:      "BUY",
-				StopPrice: 2900.0,
-				Price:     2890.0,
-				Quantity:  0.01,
+				Symbol:        "ETHUSDT",
+				PositionSide:  "SHORT",
+				Side:          "BUY",
+				Type:          "TAKE_PROFIT_MARKET",
+				StopPrice:     2900.0,
+				ClosePosition: true,
+				WorkingType:   "MARK_PRICE",
 			},
 			valid: true,
 		},
@@ -297,12 +306,8 @@ func TestTPSLParamsValidation(t *testing.T) {
 				t.Error("StopPrice must be positive")
 			}
 			
-			if tt.params.Quantity <= 0 {
-				t.Error("Quantity must be positive")
-			}
-			
-			if tt.params.Price > 0 && tt.params.Price >= tt.params.StopPrice && tt.params.Side == "BUY" {
-				t.Error("For BUY orders, Price should be less than StopPrice")
+			if tt.params.PositionSide != "LONG" && tt.params.PositionSide != "SHORT" {
+				t.Errorf("Invalid positionSide: %s", tt.params.PositionSide)
 			}
 		})
 	}
@@ -397,10 +402,10 @@ func TestMarketInfoValidation(t *testing.T) {
 
 func TestURLValuesBuildingForMarketOrder(t *testing.T) {
 	params := OrderParams{
-		Symbol:     "BTCUSDT",
-		Side:       "BUY",
-		Quantity:   0.001,
-		ReduceOnly: true,
+		Symbol:       "BTCUSDT",
+		PositionSide: "LONG",
+		Side:         "BUY",
+		Quantity:     0.001,
 	}
 	
 	urlParams := url.Values{}
@@ -408,10 +413,7 @@ func TestURLValuesBuildingForMarketOrder(t *testing.T) {
 	urlParams.Set("side", params.Side)
 	urlParams.Set("type", "MARKET")
 	urlParams.Set("quantity", strconv.FormatFloat(params.Quantity, 'f', -1, 64))
-	
-	if params.ReduceOnly {
-		urlParams.Set("reduceOnly", "true")
-	}
+	urlParams.Set("positionSide", params.PositionSide)
 	
 	// 검증
 	if urlParams.Get("symbol") != "BTCUSDT" {
@@ -426,19 +428,19 @@ func TestURLValuesBuildingForMarketOrder(t *testing.T) {
 		t.Errorf("Expected type MARKET, got %s", urlParams.Get("type"))
 	}
 	
-	if urlParams.Get("reduceOnly") != "true" {
-		t.Errorf("Expected reduceOnly true, got %s", urlParams.Get("reduceOnly"))
+	if urlParams.Get("positionSide") != "LONG" {
+		t.Errorf("Expected positionSide LONG, got %s", urlParams.Get("positionSide"))
 	}
 }
 
 func TestURLValuesBuildingForStopOrder(t *testing.T) {
 	params := OrderParams{
-		Symbol:     "XRPUSDT",
-		Side:       "BUY",
+		Symbol:       "XRPUSDT",
+		Side:         "BUY",
 		PositionSide: "LONG",
-		Quantity:   0.001,
-		StopPrice:  48000.0,
-		ReduceOnly: true,
+		Type:         "STOP_MARKET",
+		Quantity:     0.001,
+		StopPrice:    48000.0,
 	}
 	
 	urlParams := url.Values{}
@@ -450,14 +452,6 @@ func TestURLValuesBuildingForStopOrder(t *testing.T) {
 	urlParams.Set("type", "STOP_MARKET")
 	urlParams.Set("stopPrice", strconv.FormatFloat(params.StopPrice, 'f', -1, 64))
 	urlParams.Set("quantity", strconv.FormatFloat(params.Quantity, 'f', -1, 64))
-	
-	if params.PositionSide != "" {
-		urlParams.Set("positionSide", params.PositionSide)
-	}
-	
-	if params.ReduceOnly {
-		urlParams.Set("reduceOnly", "true")
-	}
 	
 	// 검증
 	if urlParams.Get("type") != "STOP_MARKET" {
@@ -471,37 +465,39 @@ func TestURLValuesBuildingForStopOrder(t *testing.T) {
 
 func TestURLValuesBuildingForTPSL(t *testing.T) {
 	params := TPSLParams{
-		Symbol:    "XRPUSDT",
-		Side:      "SELL",
-		StopPrice: 51000.0,
-		Price:     50900.0,
-		Quantity:  0.001,
+		Symbol:        "XRPUSDT",
+		PositionSide:  "LONG",
+		Side:          "SELL",
+		Type:          "TAKE_PROFIT_MARKET",
+		StopPrice:     51000.0,
+		ClosePosition: true,
+		WorkingType:   "MARK_PRICE",
 	}
 	
 	urlParams := url.Values{}
 	urlParams.Set("symbol", params.Symbol)
 	urlParams.Set("side", params.Side)
-	urlParams.Set("type", "TAKE_PROFIT_MARKET")
+	urlParams.Set("type", params.Type)
 	urlParams.Set("stopPrice", strconv.FormatFloat(params.StopPrice, 'f', -1, 64))
-	urlParams.Set("quantity", strconv.FormatFloat(params.Quantity, 'f', -1, 64))
-	urlParams.Set("reduceOnly", "true")
-	
-	if params.Price > 0 {
-		urlParams.Set("type", "TAKE_PROFIT")
-		urlParams.Set("price", strconv.FormatFloat(params.Price, 'f', -1, 64))
-	}
+	urlParams.Set("positionSide", params.PositionSide)
+	urlParams.Set("closePosition", strconv.FormatBool(params.ClosePosition))
+	urlParams.Set("workingType", params.WorkingType)
 	
 	// 검증
-	if urlParams.Get("type") != "TAKE_PROFIT" {
-		t.Errorf("Expected type TAKE_PROFIT, got %s", urlParams.Get("type"))
+	if urlParams.Get("type") != "TAKE_PROFIT_MARKET" {
+		t.Errorf("Expected type TAKE_PROFIT_MARKET, got %s", urlParams.Get("type"))
 	}
 	
-	if urlParams.Get("price") != "50900" {
-		t.Errorf("Expected price 50900, got %s", urlParams.Get("price"))
+	if urlParams.Get("stopPrice") != "51000" {
+		t.Errorf("Expected stopPrice 51000, got %s", urlParams.Get("stopPrice"))
 	}
 	
-	if urlParams.Get("reduceOnly") != "true" {
-		t.Errorf("Expected reduceOnly true, got %s", urlParams.Get("reduceOnly"))
+	if urlParams.Get("positionSide") != "LONG" {
+		t.Errorf("Expected positionSide LONG, got %s", urlParams.Get("positionSide"))
+	}
+	
+	if urlParams.Get("closePosition") != "true" {
+		t.Errorf("Expected closePosition true, got %s", urlParams.Get("closePosition"))
 	}
 }
 

@@ -74,7 +74,7 @@ type ListenKeyResponse struct {
 func (b *BinanceFuturesAPI) GetListenKey() (string, error) {
 	params := url.Values{}
 	
-	body, err := b.doRequest("POST", "/fapi/v1/listenKey", params, false)
+	body, err := b.doRequest("POST", "/fapi/v1/listenKey", params, true)
 	if err != nil {
 		return "", err
 	}
@@ -91,7 +91,7 @@ func (b *BinanceFuturesAPI) GetListenKey() (string, error) {
 func (b *BinanceFuturesAPI) KeepAliveListenKey() error {
 	params := url.Values{}
 	
-	_, err := b.doRequest("PUT", "/fapi/v1/listenKey", params, false)
+	_, err := b.doRequest("PUT", "/fapi/v1/listenKey", params, true)
 	return err
 }
 
@@ -99,7 +99,7 @@ func (b *BinanceFuturesAPI) KeepAliveListenKey() error {
 func (b *BinanceFuturesAPI) CloseListenKey() error {
 	params := url.Values{}
 	
-	_, err := b.doRequest("DELETE", "/fapi/v1/listenKey", params, false)
+	_, err := b.doRequest("DELETE", "/fapi/v1/listenKey", params, true)
 	return err
 }
 
@@ -175,28 +175,28 @@ func (b *BinanceFuturesAPI) GetPosition(symbol string) ([]*UserPosition, error) 
 	return matchingPositions, nil
 }
 
-// GetOpenOrders 모든 미체결 주문 조회
-func (b *BinanceFuturesAPI) GetOpenOrders(symbol string) ([]UserOpenOrder, error) {
-	params := url.Values{}
-	if symbol != "" {
-		params.Set("symbol", symbol)
-	}
+// // GetOpenOrders 모든 미체결 주문 조회
+// func (b *BinanceFuturesAPI) GetOpenOrders(symbol string) ([]*OpenOrder, error) {
+// 	params := url.Values{}
+// 	if symbol != "" {
+// 		params.Set("symbol", symbol)
+// 	}
 	
-	body, err := b.doRequest("GET", "/fapi/v1/openOrders", params, true)
-	if err != nil {
-		return nil, err
-	}
+// 	body, err := b.doRequest("GET", "/fapi/v1/openOrders", params, true)
+// 	if err != nil {
+// 		return nil, err
+// 	}
 	
-	var orders []UserOpenOrder
-	if err := json.Unmarshal(body, &orders); err != nil {
-		return nil, err
-	}
+// 	var orders []*OpenOrder
+// 	if err := json.Unmarshal(body, &orders); err != nil {
+// 		return nil, err
+// 	}
 	
-	return orders, nil
-}
+// 	return orders, nil
+// }
 
 // GetAllOpenOrders 전체 심볼의 미체결 주문 조회
-func (b *BinanceFuturesAPI) GetAllOpenOrders() ([]UserOpenOrder, error) {
+func (b *BinanceFuturesAPI) GetAllOpenOrders() ([]OpenOrder, error) {
 	return b.GetOpenOrders("")
 }
 
@@ -230,30 +230,30 @@ func (b *BinanceFuturesAPI) CancelOrder(symbol string, orderId int64) error {
 }
 
 // CancelAllOpenOrders 특정 심볼의 모든 미체결 주문 취소
-func (b *BinanceFuturesAPI) CancelAllOpenOrders(symbol string) error {
-	params := url.Values{}
-	params.Set("symbol", symbol)
+// func (b *BinanceFuturesAPI) CancelAllOpenOrders(symbol string) error {
+// 	params := url.Values{}
+// 	params.Set("symbol", symbol)
 	
-	_, err := b.doRequest("DELETE", "/fapi/v1/allOpenOrders", params, true)
-	return err
-}
+// 	_, err := b.doRequest("DELETE", "/fapi/v1/allOpenOrders", params, true)
+// 	return err
+// }
 
 // GetAccountInfo 계정 정보 조회 (잔고 + 포지션 통합)
-func (b *BinanceFuturesAPI) GetAccountInfo() (map[string]interface{}, error) {
-	params := url.Values{}
+// func (b *BinanceFuturesAPI) GetAccountInfo() (map[string]interface{}, error) {
+// 	params := url.Values{}
 	
-	body, err := b.doRequest("GET", "/fapi/v2/account", params, true)
-	if err != nil {
-		return nil, err
-	}
+// 	body, err := b.doRequest("GET", "/fapi/v2/account", params, true)
+// 	if err != nil {
+// 		return nil, err
+// 	}
 	
-	var account map[string]interface{}
-	if err := json.Unmarshal(body, &account); err != nil {
-		return nil, err
-	}
+// 	var account map[string]interface{}
+// 	if err := json.Unmarshal(body, &account); err != nil {
+// 		return nil, err
+// 	}
 	
-	return account, nil
-}
+// 	return account, nil
+// }
 
 // HasOpenPosition 특정 심볼에 열린 포지션이 있는지 확인
 func (b *BinanceFuturesAPI) HasOpenPosition(symbol string) (bool, error) {

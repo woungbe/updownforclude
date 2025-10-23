@@ -1,0 +1,46 @@
+// 아래 코드를 api.go 파일 끝에 추가하세요
+
+// OpenOrder 미체결 주문 정보
+type OpenOrder struct {
+	OrderID       string  `json:"orderId"`
+	Symbol        string  `json:"symbol"`
+	Status        string  `json:"status"`
+	Side          string  `json:"side"`
+	PositionSide  string  `json:"positionSide"`
+	Type          string  `json:"type"`
+	StopPrice     float64 `json:"stopPrice,string"`
+	Price         float64 `json:"price,string"`
+	OrigQty       float64 `json:"origQty,string"`
+	ClosePosition bool    `json:"closePosition"`
+	ReduceOnly    bool    `json:"reduceOnly"`
+	WorkingType   string  `json:"workingType"`
+	Time          int64   `json:"time"`
+	UpdateTime    int64   `json:"updateTime"`
+}
+
+// GetOpenOrders 심볼의 모든 미체결 주문 조회
+func (b *BinanceFuturesAPI) GetOpenOrders(symbol string) ([]OpenOrder, error) {
+	params := url.Values{}
+	params.Set("symbol", symbol)
+
+	body, err := b.doRequest("GET", "/fapi/v1/openOrders", params, true)
+	if err != nil {
+		return nil, err
+	}
+
+	var orders []OpenOrder
+	if err := json.Unmarshal(body, &orders); err != nil {
+		return nil, err
+	}
+
+	return orders, nil
+}
+
+// CancelAllOpenOrders 심볼의 모든 미체결 주문 취소
+func (b *BinanceFuturesAPI) CancelAllOpenOrders(symbol string) error {
+	params := url.Values{}
+	params.Set("symbol", symbol)
+
+	_, err := b.doRequest("DELETE", "/fapi/v1/allOpenOrders", params, true)
+	return err
+}

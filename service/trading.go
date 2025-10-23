@@ -15,17 +15,17 @@ import (
 
 // Position 포지션 정보
 type Position struct {
-	Symbol         string
-	Side           string    // "BUY" or "SELL"
-	Entries        []Entry   // 진입 기록
-	Count          int       // 현재 진입 횟수 (1~5)
-	TotalQuantity  float64   // 총 수량
-	TotalInvestment float64  // 총 투입 마진 (실제 금액 / 레버리지)
-	AvgPrice       float64   // 평균 진입가
-	
-	TPOrderID      string    // Take Profit 주문 ID
-	SLOrderID      string    // Stop Loss 주문 ID
-	NextEntryOrderID string  // 다음 회차 진입 주문 ID
+	Symbol           string
+	Side             string    // "BUY" or "SELL"
+	PositionSide     string    // "LONG" or "SHORT" (Hedge Mode)
+	Entries          []Entry   // 진입 기록
+	Count            int       // 현재 진입 횟수 (1~5)
+	TotalQuantity    float64   // 총 수량
+	TotalInvestment  float64   // 총 투입 마진 (실제 금액 / 레버리지)
+	AvgPrice         float64   // 평균 진입가
+	TPOrderID        string    // Take Profit 주문 ID
+	SLOrderID        string    // Stop Loss 주문 ID
+	NextEntryOrderID string    // 다음 회차 진입 주문 ID
 }
 
 // Entry 개별 진입 정보
@@ -39,22 +39,24 @@ type Entry struct {
 
 // TradingService 트레이딩 서비스
 type TradingService struct {
-	config      *config.Config
-	api         *binance.BinanceFuturesAPI
-	ws          *websocket.BinanceWebSocket
-	
-	mu          sync.RWMutex
-	position    *Position
+	config       *config.Config
+	api          *binance.BinanceFuturesAPI
+	ws           *websocket.BinanceWebSocket
+
+	mu           sync.RWMutex
+	position     *Position
 	currentPrice float64
-	marketInfo  *binance.MarketInfo
-	
-	running     bool
-	stopChan    chan struct{}
-	
+	marketInfo   *binance.MarketInfo
+
+	running    bool
+	restarting bool // ✅ 재시작 진행 중 가드
+	stopChan   chan struct{}
+
 	// 회차별 마진 금액 (실제 주문 금액 = 마진 * 레버리지)
 	entryMargins []float64
-	
-	initialSide string // 초기 진입 방향
+
+	initialSide  string // 초기 진입 방향 (BUY 또는 SELL)
+	positionSide string // 포지션 방향 (LONG 또는 SHORT) - Hedge Mode 전용
 }
 
 // NewTradingService 새로운 트레이딩 서비스 생성
@@ -64,24 +66,31 @@ func NewTradingService(cfg *config.Config, initialSide string) *TradingService {
 		cfg.BinanceAPISecret,
 		cfg.BinanceTestnet,
 	)
-	
+
 	ws := websocket.NewBinanceWebSocket(cfg.BinanceTestnet)
-	
+
 	if initialSide != "BUY" && initialSide != "SELL" {
 		initialSide = "BUY" // 기본값
 	}
-	
-	ts := &TradingService{
-		config:      cfg,
-		api:         api,
-		ws:          ws,
-		stopChan:    make(chan struct{}),
-		initialSide: initialSide,
+
+	// Hedge Mode: BUY -> LONG, SELL -> SHORT
+	positionSide := "LONG"
+	if initialSide == "SELL" {
+		positionSide = "SHORT"
 	}
-	
+
+	ts := &TradingService{
+		config:       cfg,
+		api:          api,
+		ws:           ws,
+		stopChan:     make(chan struct{}),
+		initialSide:  initialSide,
+		positionSide: positionSide,
+	}
+
 	// 회차별 마진 금액 계산
 	ts.calculateEntryMargins()
-	
+
 	return ts
 }
 
@@ -91,16 +100,16 @@ func (ts *TradingService) calculateEntryMargins() {
 	maxPositions := cfg.MaxPositions
 	multiplier := cfg.EntryMultiplier
 	totalMargin := cfg.InvestmentAmount // 총 마진 금액
-	
+
 	// 등비수열의 합: S = a * (r^n - 1) / (r - 1)
 	sumRatio := (math.Pow(multiplier, float64(maxPositions)) - 1) / (multiplier - 1)
 	firstMargin := totalMargin / sumRatio
-	
+
 	ts.entryMargins = make([]float64, maxPositions)
 	for i := 0; i < maxPositions; i++ {
 		ts.entryMargins[i] = firstMargin * math.Pow(multiplier, float64(i))
 	}
-	
+
 	log.Println("💰 Entry margins calculated (Margin amount, Order = Margin × Leverage):")
 	for i, margin := range ts.entryMargins {
 		orderAmount := margin * float64(cfg.Leverage)
@@ -119,17 +128,18 @@ func (ts *TradingService) Start() error {
 	}
 	ts.running = true
 	ts.mu.Unlock()
-	
+
 	// 설정 출력
 	ts.config.PrintStrategy()
-	
+	log.Printf("🔄 Position Mode: HEDGE (positionSide: %s)", ts.positionSide)
+
 	// 레버리지 설정
 	if err := ts.api.SetLeverage(ts.config.Strategy.Symbol, ts.config.Strategy.Leverage); err != nil {
 		log.Printf("⚠️  Failed to set leverage: %v", err)
 	} else {
 		log.Printf("✅ Leverage set to %dx", ts.config.Strategy.Leverage)
 	}
-	
+
 	// 마켓 정보 조회
 	marketInfo, err := ts.api.GetMarketInfo(ts.config.Strategy.Symbol)
 	if err != nil {
@@ -137,31 +147,45 @@ func (ts *TradingService) Start() error {
 	}
 	ts.marketInfo = marketInfo
 	log.Printf("✅ Market Info: MinQty=%.8f, StepSize=%.8f", marketInfo.MinQty, marketInfo.StepSize)
-	
-	// WebSocket 핸들러 등록
+
+	// 가격 WebSocket 핸들러 등록
 	ts.ws.OnPrice(ts.handlePriceUpdate)
-	
-	// WebSocket 구독 시작
+
+	// 유저 데이터 스트림 시작 (listenKey 발급)
+	listenKey, err := ts.api.GetListenKey()
+	if err != nil {
+		return fmt.Errorf("failed to start user data stream: %w", err)
+	}
+	log.Printf("✅ User Data Stream started (listenKey=%s)", listenKey)
+
+	// 주문 업데이트 핸들러 등록 (USER_DATA 스트림)
+	ts.ws.OnOrderUpdate(ts.handleOrderUpdate)
+	// USER_DATA 구독 (주문/체결 이벤트 수신)
+	if err := ts.ws.SubscribeUserData(listenKey); err != nil {
+		return fmt.Errorf("failed to subscribe user data stream: %w", err)
+	}
+
+	// 가격 스트림 구독 시작
 	symbols := []string{ts.config.Strategy.Symbol}
 	if err := ts.ws.Subscribe(symbols, true, false); err != nil {
 		return fmt.Errorf("failed to subscribe websocket: %w", err)
 	}
-	
+
 	log.Println("✅ Trading service started successfully")
-	
+
 	// 가격 수신 대기
 	log.Println("⏳ Waiting for price data...")
 	time.Sleep(3 * time.Second)
-	
+
 	// 초기 진입 (프로그램 시작과 동시에)
-	log.Printf("🎯 Auto-entering initial position: %s", ts.initialSide)
+	log.Printf("🎯 Auto-entering initial position: %s (Position: %s)", ts.initialSide, ts.positionSide)
 	if err := ts.initialEntry(); err != nil {
 		return fmt.Errorf("failed to enter initial position: %w", err)
 	}
-	
+
 	// 메인 루프 시작
 	go ts.mainLoop()
-	
+
 	return nil
 }
 
@@ -169,15 +193,15 @@ func (ts *TradingService) Start() error {
 func (ts *TradingService) Stop() {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	
+
 	if !ts.running {
 		return
 	}
-	
+
 	ts.running = false
 	close(ts.stopChan)
 	ts.ws.Close()
-	
+
 	log.Println("Trading service stopped")
 }
 
@@ -187,7 +211,7 @@ func (ts *TradingService) handlePriceUpdate(data websocket.PriceData) {
 	if err != nil {
 		return
 	}
-	
+
 	ts.mu.Lock()
 	ts.currentPrice = price
 	ts.mu.Unlock()
@@ -197,7 +221,7 @@ func (ts *TradingService) handlePriceUpdate(data websocket.PriceData) {
 func (ts *TradingService) mainLoop() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	
+
 	for {
 		select {
 		case <-ts.stopChan:
@@ -214,11 +238,11 @@ func (ts *TradingService) checkPositionStatus() {
 	currentPrice := ts.currentPrice
 	position := ts.position
 	ts.mu.RUnlock()
-	
+
 	if currentPrice == 0 || position == nil {
 		return
 	}
-	
+
 	// 포지션 상태 출력
 	ts.printPositionStatus(currentPrice, position)
 }
@@ -227,53 +251,56 @@ func (ts *TradingService) checkPositionStatus() {
 func (ts *TradingService) initialEntry() error {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	
+
 	if ts.position != nil {
 		return fmt.Errorf("position already exists")
 	}
-	
+
 	currentPrice := ts.currentPrice
 	if currentPrice == 0 {
 		return fmt.Errorf("current price not available")
 	}
-	
+
 	side := ts.initialSide
-	
+	positionSide := ts.positionSide
+
 	// 1회차 마진 금액
 	margin := ts.entryMargins[0]
 	leverage := float64(ts.config.Strategy.Leverage)
-	
+
 	// 실제 주문 금액 = 마진 * 레버리지
 	orderAmount := margin * leverage
-	
+
 	// 수량 계산: 주문금액 / 가격
 	quantity := orderAmount / currentPrice
 	quantity = ts.roundQuantity(quantity)
-	
+
 	log.Printf("🎯 Initial Entry (Round 1/%d)", ts.config.Strategy.MaxPositions)
+	log.Printf("   Position Side: %s (Hedge Mode)", positionSide)
 	log.Printf("   Side: %s", side)
 	log.Printf("   Current Price: %.2f USDT", currentPrice)
 	log.Printf("   Margin: %.2f USDT", margin)
 	log.Printf("   Order Amount: %.2f USDT (Margin × %d)", orderAmount, int(leverage))
 	log.Printf("   Quantity: %.8f", quantity)
-	
-	// 시장가 주문
+
+	// 시장가 주문 (Hedge Mode)
 	order, err := ts.api.MarketOrder(binance.OrderParams{
 		Symbol:       ts.config.Strategy.Symbol,
-		PositionSide: "BOTH", // 단일 포지션 모드
+		PositionSide: positionSide, // LONG 또는 SHORT
 		Side:         side,
 		Quantity:     quantity,
 	})
 	if err != nil {
 		return fmt.Errorf("market order failed: %w", err)
 	}
-	
+
 	log.Printf("✅ Market order executed: %+v", order)
-	
+
 	// 포지션 생성
 	position := &Position{
 		Symbol:          ts.config.Strategy.Symbol,
 		Side:            side,
+		PositionSide:    positionSide,
 		Count:           1,
 		TotalQuantity:   quantity,
 		TotalInvestment: margin,
@@ -288,133 +315,190 @@ func (ts *TradingService) initialEntry() error {
 			},
 		},
 	}
-	
+
 	ts.position = position
-	
-	// TP/SL 설정
-	if err := ts.setTPSL(position); err != nil {
-		log.Printf("⚠️  Failed to set TP/SL: %v", err)
+
+	// 포지션 진입 직후 즉시 TP/SL 설정 (현재 포지션)
+	log.Println("⏳ Setting TP/SL orders for current position...")
+	time.Sleep(1 * time.Second) // 포지션 반영 대기
+
+	if err := ts.ensureTPSL(position); err != nil {
+		log.Printf("❌ Failed to set TP/SL for current position: %v", err)
+		return fmt.Errorf("TP/SL setup failed: %w", err)
 	}
-	
-	// 2회차 진입 주문 설정 (반대 방향)
+
+	// 포지션 진입 직후 즉시 2회차 조건부 주문 설정 (반대 방향)
+	log.Println("⏳ Setting conditional order for next entry...")
+	time.Sleep(500 * time.Millisecond)
+
 	if err := ts.setNextEntry(position); err != nil {
-		log.Printf("⚠️  Failed to set next entry: %v", err)
+		log.Printf("❌ Failed to set next entry: %v", err)
+		return fmt.Errorf("Next entry setup failed: %w", err)
 	}
-	
-	log.Println("✅ Initial position established successfully")
-	
+
+	log.Println("✅ Initial position established successfully with TP/SL and conditional orders")
+
 	return nil
 }
 
-// setTPSL TP/SL 주문 설정
+// setTPSL TP/SL 주문 설정 (Hedge Mode) - 현재 포지션 기준
 func (ts *TradingService) setTPSL(position *Position) error {
 	cfg := ts.config.Strategy
-	
-	// TP 가격 계산
-	tpPrice := position.AvgPrice * (1 + cfg.TakeProfitPct/100)
-	tpSide := "SELL"
-	if position.Side == "SELL" {
-		tpPrice = position.AvgPrice * (1 - cfg.TakeProfitPct/100)
-		tpSide = "BUY"
+
+	// 현재 포지션의 평균 진입가 기준으로 TP/SL 계산
+	entryPrice := position.AvgPrice
+
+	// TP 가격 및 Side 계산
+	var tpPrice float64
+	var tpSide string
+
+	if position.PositionSide == "LONG" {
+		// LONG 포지션: 진입가보다 높은 가격에서 매도
+		tpPrice = entryPrice * (1 + cfg.TakeProfitPct/100)
+		tpSide = "SELL" // LONG 포지션 청산
+	} else { // SHORT
+		// SHORT 포지션: 진입가보다 낮은 가격에서 매수
+		tpPrice = entryPrice * (1 - cfg.TakeProfitPct/100)
+		tpSide = "BUY" // SHORT 포지션 청산
 	}
-	
-	// SL 가격 계산
-	slPrice := position.AvgPrice * (1 - cfg.StopLossPct/100)
-	slSide := "SELL"
-	if position.Side == "SELL" {
-		slPrice = position.AvgPrice * (1 + cfg.StopLossPct/100)
-		slSide = "BUY"
+
+	// SL 가격 및 Side 계산
+	var slPrice float64
+	var slSide string
+
+	if position.PositionSide == "LONG" {
+		// LONG 포지션: 진입가보다 낮은 가격에서 매도
+		slPrice = entryPrice * (1 - cfg.StopLossPct/100)
+		slSide = "SELL" // LONG 포지션 청산
+	} else { // SHORT
+		// SHORT 포지션: 진입가보다 높은 가격에서 매수
+		slPrice = entryPrice * (1 + cfg.StopLossPct/100)
+		slSide = "BUY" // SHORT 포지션 청산
 	}
-	
-	log.Printf("📊 Setting TP/SL")
-	log.Printf("   TP: %.2f USDT (%s, +%.2f%%)", tpPrice, tpSide, cfg.TakeProfitPct)
-	log.Printf("   SL: %.2f USDT (%s, -%.2f%%)", slPrice, slSide, cfg.StopLossPct)
-	
-	// Take Profit 주문
+
+	// 가격 반올림 (TickSize 기준)
+	tpPrice = ts.roundPrice(tpPrice)
+	slPrice = ts.roundPrice(slPrice)
+
+	log.Printf("📊 Setting TP/SL Orders (Position: %s, Entry: %.2f)", position.PositionSide, entryPrice)
+	log.Printf("   TP: %.2f USDT (Side: %s, +%.2f%% from entry)", tpPrice, tpSide, cfg.TakeProfitPct)
+	log.Printf("   SL: %.2f USDT (Side: %s, -%.2f%% from entry)", slPrice, slSide, cfg.StopLossPct)
+	log.Printf("   Quantity: %.8f", position.TotalQuantity)
+
+	// Take Profit 주문 (TAKE_PROFIT_MARKET)
+	log.Println("   🎯 Placing Take Profit order...")
 	tpOrder, err := ts.api.SetTPSL(binance.TPSLParams{
-		Symbol:       position.Symbol,
-		PositionSide: "BOTH",
-		Side:         tpSide,
-		StopPrice:    tpPrice,
-		Quantity:     position.TotalQuantity,
+		Symbol:        position.Symbol,
+		PositionSide:  position.PositionSide, // LONG 또는 SHORT
+		Side:          tpSide,
+		StopPrice:     tpPrice,
+		Type:          "TAKE_PROFIT_MARKET",
+		ClosePosition: true,
+		WorkingType:   "CONTRACT_PRICE",
 	})
 	if err != nil {
+		log.Printf("   ❌ TP order failed: %v", err)
 		return fmt.Errorf("TP order failed: %w", err)
 	}
-	log.Printf("✅ TP order set: %+v", tpOrder)
-	
-	// Stop Loss 주문
-	slOrder, err := ts.api.StopMarketOrder(binance.OrderParams{
-		Symbol:       position.Symbol,
-		PositionSide: "BOTH",
-		Side:         slSide,
-		StopPrice:    slPrice,
-		Quantity:     position.TotalQuantity,
-		ReduceOnly:   true,
+	log.Printf("   ✅ TP order placed successfully: %+v", tpOrder)
+
+	// Stop Loss 주문 (STOP_MARKET with reduceOnly)
+	log.Println("   🛡️  Placing Stop Loss order...")
+	slOrder, err := ts.api.SetTPSL(binance.TPSLParams{
+		Symbol:        position.Symbol,
+		PositionSide:  position.PositionSide, // LONG 또는 SHORT
+		Side:          slSide,
+		StopPrice:     slPrice,
+		Type:          "STOP_MARKET",
+		ClosePosition: true,
+		WorkingType:   "CONTRACT_PRICE",
 	})
 	if err != nil {
+		log.Printf("   ❌ SL order failed: %v", err)
 		return fmt.Errorf("SL order failed: %w", err)
 	}
-	log.Printf("✅ SL order set: %+v", slOrder)
-	
+	log.Printf("   ✅ SL order placed successfully: %+v", slOrder)
+
 	return nil
 }
 
-// setNextEntry 다음 회차 진입 주문 설정 (반대 방향)
+// setNextEntry 다음 회차 진입 조건부 주문 설정 (반대 방향, Hedge Mode)
 func (ts *TradingService) setNextEntry(position *Position) error {
 	if position.Count >= ts.config.Strategy.MaxPositions {
 		log.Println("⚠️  Max positions reached, no next entry")
 		return nil
 	}
-	
+
+	// 이 포지션에 TP/SL 이 없다면 우선 세팅
+	if err := ts.ensureTPSL(position); err != nil {
+		log.Printf("❌ ensureTPSL failed: %v", err)
+		// 정책상 여기서 return err 해도 됨. 현재는 경고만 남기고 계속.
+	}
+
 	cfg := ts.config.Strategy
 	nextCount := position.Count + 1
-	
-	// 반대 포지션 방향
-	nextSide := "SELL"
-	if position.Side == "SELL" {
-		nextSide = "BUY"
+
+	// 현재 포지션의 평균 진입가 기준
+	currentEntryPrice := position.AvgPrice
+
+	// 반대 포지션 방향 (Hedge Mode)
+	var nextSide string
+	var nextPositionSide string
+	var entryPrice float64
+
+	if position.PositionSide == "LONG" {
+		// LONG 포지션 -> 가격 하락시 SHORT 진입
+		nextPositionSide = "SHORT"
+		nextSide = "SELL" // SHORT 진입은 SELL
+		entryPrice = currentEntryPrice * (1 - cfg.ReverseEntryPct/100)
+	} else { // SHORT
+		// SHORT 포지션 -> 가격 상승시 LONG 진입
+		nextPositionSide = "LONG"
+		nextSide = "BUY" // LONG 진입은 BUY
+		entryPrice = currentEntryPrice * (1 + cfg.ReverseEntryPct/100)
 	}
-	
-	// 진입 가격 계산 (반대 매매 간격)
-	entryPrice := position.AvgPrice * (1 - cfg.ReverseEntryPct/100)
-	if position.Side == "SELL" {
-		entryPrice = position.AvgPrice * (1 + cfg.ReverseEntryPct/100)
-	}
-	
+
+	// 가격 반올림
+	entryPrice = ts.roundPrice(entryPrice)
+
 	// 다음 회차 마진 금액
 	nextMargin := ts.entryMargins[nextCount-1]
 	leverage := float64(cfg.Leverage)
-	
+
 	// 실제 주문 금액 = 마진 * 레버리지
 	nextOrderAmount := nextMargin * leverage
-	
+
 	// 수량 계산
 	nextQuantity := nextOrderAmount / entryPrice
 	nextQuantity = ts.roundQuantity(nextQuantity)
-	
-	log.Printf("📌 Setting next entry order (Round %d/%d)",
-		nextCount, cfg.MaxPositions)
-	log.Printf("   Side: %s (Reverse direction)", nextSide)
-	log.Printf("   Entry Price: %.2f USDT (-%.2f%%)", entryPrice, cfg.ReverseEntryPct)
+
+	log.Printf("📌 Setting Conditional Order for Next Entry (Round %d/%d)", nextCount, cfg.MaxPositions)
+	log.Printf("   Current Position: %s at %.2f USDT", position.PositionSide, currentEntryPrice)
+	log.Printf("   Next Position: %s (Reverse direction)", nextPositionSide)
+	log.Printf("   Entry Trigger: %.2f USDT (%.2f%% from current)", entryPrice, cfg.ReverseEntryPct)
+	log.Printf("   Side: %s", nextSide)
 	log.Printf("   Margin: %.2f USDT", nextMargin)
 	log.Printf("   Order Amount: %.2f USDT (Margin × %d)", nextOrderAmount, int(leverage))
 	log.Printf("   Quantity: %.8f", nextQuantity)
-	
-	// Stop Market 주문
-	order, err := ts.api.StopMarketOrder(binance.OrderParams{
-		Symbol:       position.Symbol,
-		PositionSide: "BOTH",
-		Side:         nextSide,
-		StopPrice:    entryPrice,
-		Quantity:     nextQuantity,
+
+	// STOP_MARKET 조건부 주문 (반대 방향으로 새 포지션 진입)
+	log.Println("   ⏰ Placing conditional STOP_MARKET order...")
+	_, err := ts.api.StopMarketOrder(binance.OrderParams{
+		Symbol:        position.Symbol,
+		PositionSide:  nextPositionSide, // 반대 포지션
+		Side:          nextSide,
+		Type:          "STOP_MARKET",
+		StopPrice:     entryPrice,
+		Quantity:      nextQuantity,
+		ClosePosition: false,
+		WorkingType:   "CONTRACT_PRICE",
 	})
 	if err != nil {
+		log.Printf("   ❌ Conditional order failed: %v", err)
 		return fmt.Errorf("next entry order failed: %w", err)
 	}
-	
-	log.Printf("✅ Next entry Stop Market order set: %+v", order)
-	
+
+	log.Printf("   ✅ Conditional order placed successfully")
 	return nil
 }
 
@@ -423,45 +507,62 @@ func (ts *TradingService) roundQuantity(quantity float64) float64 {
 	if ts.marketInfo == nil {
 		return quantity
 	}
-	
+
 	stepSize := ts.marketInfo.StepSize
 	if stepSize == 0 {
 		return quantity
 	}
-	
+
 	precision := int(math.Round(math.Log10(1 / stepSize)))
 	multiplier := math.Pow(10, float64(precision))
-	
+
 	return math.Floor(quantity*multiplier) / multiplier
+}
+
+// roundPrice 가격을 마켓의 tickSize에 맞게 반올림
+func (ts *TradingService) roundPrice(price float64) float64 {
+	if ts.marketInfo == nil {
+		return price
+	}
+
+	tickSize := ts.marketInfo.TickSize
+	if tickSize == 0 {
+		return price
+	}
+
+	precision := int(math.Round(math.Log10(1 / tickSize)))
+	multiplier := math.Pow(10, float64(precision))
+
+	return math.Round(price*multiplier) / multiplier
 }
 
 // printPositionStatus 포지션 상태 출력
 func (ts *TradingService) printPositionStatus(currentPrice float64, position *Position) {
 	cfg := ts.config.Strategy
 	leverage := float64(cfg.Leverage)
-	
+
 	// 손익 계산 (마진 기준)
 	pnl := 0.0
 	pnlPct := 0.0
-	
-	if position.Side == "BUY" {
+
+	if position.PositionSide == "LONG" {
 		pnl = ((currentPrice - position.AvgPrice) / position.AvgPrice) * position.TotalInvestment * leverage
 		pnlPct = ((currentPrice - position.AvgPrice) / position.AvgPrice) * 100 * leverage
-	} else {
+	} else { // SHORT
 		pnl = ((position.AvgPrice - currentPrice) / position.AvgPrice) * position.TotalInvestment * leverage
 		pnlPct = ((position.AvgPrice - currentPrice) / position.AvgPrice) * 100 * leverage
 	}
-	
+
 	// TP/SL 가격 계산
 	tpPrice := position.AvgPrice * (1 + cfg.TakeProfitPct/100)
 	slPrice := position.AvgPrice * (1 - cfg.StopLossPct/100)
-	if position.Side == "SELL" {
+	if position.PositionSide == "SHORT" {
 		tpPrice = position.AvgPrice * (1 - cfg.TakeProfitPct/100)
 		slPrice = position.AvgPrice * (1 + cfg.StopLossPct/100)
 	}
-	
-	log.Printf("📊 Position Status [Round %d/%d]",
-		position.Count, cfg.MaxPositions)
+
+	log.Printf("📊 Position Status [Round %d/%d] - %s Position",
+		position.Count, cfg.MaxPositions, position.PositionSide)
 	log.Printf("   Side: %s", position.Side)
 	log.Printf("   Quantity: %.8f", position.TotalQuantity)
 	log.Printf("   Avg Entry: %.2f USDT", position.AvgPrice)
@@ -486,3 +587,375 @@ func (ts *TradingService) GetCurrentPrice() float64 {
 	defer ts.mu.RUnlock()
 	return ts.currentPrice
 }
+
+// (가정) 바이낸스 선물 ORDER_TRADE_UPDATE를 래핑한 구조체
+// 필드명이 다르면 아래 사용부의 이름만 맞춰주세요.
+type OrderUpdate = websocket.WSOrderUpdate
+// 예시 필드: Symbol, OrderType, Status, ClosePosition bool, Side, PositionSide, AvgPrice, ExecutedQty
+
+// 주문 업데이트 콜백
+func (ts *TradingService) handleOrderUpdate(u OrderUpdate) {
+	// 관심 심볼만 처리
+	if u.Symbol != ts.config.Strategy.Symbol {
+		return
+	}
+
+	// ① 조건부 진입(STOP_MARKET) 주문 체결 → 반대 포지션 신규 진입
+	if u.OrderType == "STOP_MARKET" && u.Status == "FILLED" && !u.ClosePosition {
+		ts.onConditionalEntryFilled(u)
+		return
+	}
+
+	// ② TP/SL(ClosePosition=true) 체결 → 포지션 종료 후 정리/재시작 시도
+	if (u.OrderType == "TAKE_PROFIT_MARKET" || u.OrderType == "STOP_MARKET") &&
+		u.Status == "FILLED" && u.ClosePosition {
+		ts.onPositionClosed(u.PositionSide)
+		// 정리 후 자동 재시작 시도 (비동기)
+		go ts.tryRestartIfFlat()
+		return
+	}
+}
+
+// STOP_MARKET 체결 이후: 반대 포지션 추가 + TP/SL + 다음 조건부 주문 세팅
+func (ts *TradingService) onConditionalEntryFilled(u OrderUpdate) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+
+	// 체결 정보
+	filledSide := u.Side              // "BUY" or "SELL"
+	newPositionSide := u.PositionSide // "LONG" or "SHORT"
+	filledPrice := u.AvgPrice
+	filledQty := u.ExecutedQty
+
+	// 이미 포지션이 없다면 2회차가 아닌 1회차처럼 처리
+	currentCount := 0
+	totalInvestment := 0.0
+	var entries []Entry
+	if ts.position != nil {
+		currentCount = ts.position.Count
+		totalInvestment = ts.position.TotalInvestment
+		entries = append(entries, ts.position.Entries...)
+	}
+
+	// 다음 회차 인덱스
+	nextIndex := currentCount // 0-based (0:1회차, 1:2회차…)
+	nextMargin := ts.safeEntryMargin(nextIndex)
+
+	// 새 진입 엔트리 추가
+	entries = append(entries, Entry{
+		Price:      filledPrice,
+		Quantity:   filledQty,
+		MarginUsed: nextMargin,
+		Side:       filledSide,
+		Time:       time.Now(),
+	})
+
+	// 단일 포지션 슬롯을 "이번에 체결된 포지션"으로 스위치 (간단 구현)
+	ts.position = &Position{
+		Symbol:          ts.config.Strategy.Symbol,
+		Side:            filledSide,
+		PositionSide:    newPositionSide,
+		Count:           currentCount + 1,
+		TotalQuantity:   filledQty,
+		TotalInvestment: totalInvestment + nextMargin,
+		AvgPrice:        filledPrice,
+		Entries:         entries,
+	}
+
+	log.Printf("✅ STOP_MARKET filled → Opened %s (%s) at %.8f, qty=%.8f",
+		filledSide, newPositionSide, filledPrice, filledQty)
+
+	// ⭐ 포지션 진입 직후 약간의 대기 (거래소 동기화 시간)
+	ts.mu.Unlock()
+	time.Sleep(1500 * time.Millisecond)
+	ts.mu.Lock()
+
+	// ⭐ 거래소에서 실제 포지션 및 TP/SL 주문 상태 검증 후 없으면 재설정
+	log.Printf("🔍 Verifying TP/SL orders for %s (%s)...", ts.position.Symbol, ts.position.PositionSide)
+	if err := ts.verifyAndEnsureTPSL(ts.position); err != nil {
+		log.Printf("❌ verifyAndEnsureTPSL after conditional fill failed: %v", err)
+	}
+
+	// 다음 회차 조건부 주문(다시 '반대 방향') 세팅
+	if err := ts.setNextEntry(ts.position); err != nil {
+		log.Printf("❌ setNextEntry after conditional fill failed: %v", err)
+	}
+}
+
+// 다음 회차 마진 안전 조회 (배열 오버런 방지)
+func (ts *TradingService) safeEntryMargin(index int) float64 {
+	if index < 0 {
+		return 0
+	}
+	if index >= len(ts.entryMargins) {
+		// 최대 회차 초과 시 마지막 회차 금액을 재사용(혹은 0 반환 등 정책 선택)
+		return ts.entryMargins[len(ts.entryMargins)-1]
+	}
+	return ts.entryMargins[index]
+}
+
+// ensureTPSL: 해당 포지션에 TP/SL 이 없는 경우 즉시 세팅 (로컬 상태 기준)
+func (ts *TradingService) ensureTPSL(position *Position) error {
+	// 이미 둘 다 있으면 패스
+	if position.TPOrderID != "" && position.SLOrderID != "" {
+		return nil
+	}
+
+	log.Printf("🧷 No TP/SL detected for %s (%s). Setting TP/SL now...",
+		position.Symbol, position.PositionSide)
+
+	if err := ts.setTPSL(position); err != nil {
+		return fmt.Errorf("ensureTPSL failed: %w", err)
+	}
+
+	// (응답으로 ID 채우지 않는 래퍼면) 중복 재설정 방지 마커
+	if position.TPOrderID == "" {
+		position.TPOrderID = fmt.Sprintf("tp-set-%d", time.Now().UnixNano())
+	}
+	if position.SLOrderID == "" {
+		position.SLOrderID = fmt.Sprintf("sl-set-%d", time.Now().UnixNano())
+	}
+
+	return nil
+}
+
+// verifyAndEnsureTPSL: 거래소에서 실제 TP/SL 주문을 확인하고 없으면 재설정
+func (ts *TradingService) verifyAndEnsureTPSL(position *Position) error {
+	if position == nil {
+		return fmt.Errorf("position is nil")
+	}
+
+	symbol := position.Symbol
+	positionSide := position.PositionSide
+
+	// 거래소에서 현재 미체결 주문 조회
+	openOrders, err := ts.api.GetOpenOrders(symbol)
+	if err != nil {
+		return fmt.Errorf("failed to get open orders: %w", err)
+	}
+
+	// TP/SL 주문 존재 여부 확인
+	hasTP := false
+	hasSL := false
+
+	for _, order := range openOrders {
+		// 현재 포지션 사이드와 일치하는 주문만 확인
+		if order.PositionSide != positionSide {
+			continue
+		}
+
+		// TAKE_PROFIT_MARKET 주문 확인
+		if order.Type == "TAKE_PROFIT_MARKET" {
+			hasTP = true
+			log.Printf("   ✅ TP order found: OrderID=%s, StopPrice=%.2f", 
+				order.OrderID, order.StopPrice)
+		}
+
+		// STOP_MARKET 주문 중 청산 주문만 확인 (ClosePosition=true or ReduceOnly=true)
+		if order.Type == "STOP_MARKET" && (order.ClosePosition || order.ReduceOnly) {
+			hasSL = true
+			log.Printf("   ✅ SL order found: OrderID=%s, StopPrice=%.2f", 
+				order.OrderID, order.StopPrice)
+		}
+	}
+
+	// TP/SL이 모두 존재하면 OK
+	if hasTP && hasSL {
+		log.Printf("   ✅ Both TP and SL orders verified for %s (%s)", symbol, positionSide)
+		return nil
+	}
+
+	// 하나라도 없으면 재설정
+	if !hasTP {
+		log.Printf("   ⚠️  TP order NOT found for %s (%s)", symbol, positionSide)
+	}
+	if !hasSL {
+		log.Printf("   ⚠️  SL order NOT found for %s (%s)", symbol, positionSide)
+	}
+
+	log.Printf("   🔧 Re-setting TP/SL orders...")
+
+	// TP/SL 재설정
+	if err := ts.setTPSL(position); err != nil {
+		return fmt.Errorf("failed to re-set TP/SL: %w", err)
+	}
+
+	log.Printf("   ✅ TP/SL orders re-set successfully for %s (%s)", symbol, positionSide)
+
+	// 재설정 마커 업데이트
+	position.TPOrderID = fmt.Sprintf("tp-verify-%d", time.Now().UnixNano())
+	position.SLOrderID = fmt.Sprintf("sl-verify-%d", time.Now().UnixNano())
+
+	return nil
+}
+
+// 포지션 종료 후 정리 로직(반대 포지션 청산 + 미체결 취소)
+func (ts *TradingService) onPositionClosed(closedSide string) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+
+	symbol := ts.config.Strategy.Symbol
+
+	log.Printf("🧹 Position closed detected: %s (%s). Running cleanup...", symbol, closedSide)
+
+	// 로컬 상태 비움
+	ts.position = nil
+
+	// 1) 반대쪽 포지션이 있는지 검사 후 있으면 강제 청산
+	if err := ts.liquidateOppositeIfAny(symbol, closedSide); err != nil {
+		log.Printf("❌ liquidateOppositeIfAny failed: %v", err)
+	}
+
+	// 2) 남아 있는 미체결 모두 취소
+	if err := ts.cancelAllOpenOrders(symbol); err != nil {
+		log.Printf("❌ cancelAllOpenOrders failed: %v", err)
+	} else {
+		log.Printf("✅ All open orders cancelled for %s", symbol)
+	}
+}
+
+// 반대 사이드 포지션이 남아 있으면 마켓 reduceOnly로 청산
+func (ts *TradingService) liquidateOppositeIfAny(symbol, closedSide string) error {
+	// closedSide: "LONG" 또는 "SHORT"
+	opp := "LONG"
+	if closedSide == "LONG" {
+		opp = "SHORT"
+	}
+
+	// --- 거래소에서 현재 포지션 수량 조회 ---
+	posInfo, err := ts.api.GetPosition(symbol) // 구현체에 맞게 수정
+	if err != nil {
+		return fmt.Errorf("get position info failed: %w", err)
+	}
+
+	// opp 사이드 보유 수량 확인
+	var oppQty float64
+	for _, pos := range posInfo {
+		if pos.PositionSide == opp {
+			oppQty = math.Abs(pos.PositionAmt)
+			break
+		}
+	}
+
+	if oppQty <= 0 {
+		log.Printf("ℹ️ No opposite position remains (%s).", opp)
+		return nil
+	}
+
+	// opp 사이드 청산을 위한 주문 방향 결정
+	// LONG 청산은 SELL, SHORT 청산은 BUY
+	side := "SELL"
+	if opp == "SHORT" {
+		side = "BUY"
+	}
+
+	// 마켓 reduceOnly로 청산 (OrderParams에 ReduceOnly가 없으면 추가)
+	log.Printf("🔻 Liquidating opposite side: %s qty=%.8f by %s MARKET reduceOnly", opp, oppQty, side)
+	_, err = ts.api.MarketOrder(binance.OrderParams{
+		Symbol:       symbol,
+		PositionSide: opp,    // "LONG" or "SHORT"
+		Side:         side,   // "SELL" or "BUY"
+		Quantity:     oppQty, // 전량
+		ReduceOnly:   true,   // 래퍼 필드에 맞게 조정
+	})
+	if err != nil {
+		return fmt.Errorf("opposite liquidation failed: %w", err)
+	}
+	log.Printf("✅ Opposite side liquidated: %s", opp)
+	return nil
+}
+
+// 심볼의 모든 미체결을 취소
+func (ts *TradingService) cancelAllOpenOrders(symbol string) error {
+	if err := ts.api.CancelAllOpenOrders(symbol); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ====== ⬇️ 자동 재시작 관련 로직 추가 ⬇️ ======
+
+// 정리 이후 완전히 평탄화(포지션 0, 미체결 0) 되었는지 확인
+func (ts *TradingService) isCompletelyFlat() (bool, error) {
+	symbol := ts.config.Strategy.Symbol
+
+	// 1) 거래소 포지션 확인 (LONG/SHORT 모두 0)
+	posInfo, err := ts.api.GetPosition(symbol)
+	if err != nil {
+		return false, fmt.Errorf("get position failed: %w", err)
+	}
+	for _, p := range posInfo {
+		if math.Abs(p.PositionAmt) > 0 {
+			return false, nil
+		}
+	}
+
+	// 2) 미체결 주문 확인 (0)
+	openOrders, err := ts.api.GetOpenOrders(symbol)
+	if err != nil {
+		return false, fmt.Errorf("get open orders failed: %w", err)
+	}
+	if len(openOrders) > 0 {
+		return false, nil
+	}
+
+	return true, nil
+}
+
+// 완전 평탄화면, 처음부터 다시 시작
+func (ts *TradingService) tryRestartIfFlat() {
+	ts.mu.Lock()
+	if ts.restarting || !ts.running {
+		ts.mu.Unlock()
+		return
+	}
+	ts.restarting = true
+	ts.mu.Unlock()
+
+	defer func() {
+		ts.mu.Lock()
+		ts.restarting = false
+		ts.mu.Unlock()
+	}()
+
+	// 약간의 지연 후 점검 (거래소 상태 동기화 대기)
+	time.Sleep(800 * time.Millisecond)
+
+	ok, err := ts.isCompletelyFlat()
+	if err != nil {
+		log.Printf("❌ isCompletelyFlat error: %v", err)
+		return
+	}
+	if !ok {
+		log.Printf("⏸️ Not flat yet, skip restart.")
+		return
+	}
+
+	log.Printf("🔁 All clear (flat). Restarting from scratch...")
+
+	// 내부 상태 재설정
+	ts.mu.Lock()
+	ts.position = nil
+	ts.mu.Unlock()
+
+	// 가격이 준비될 때까지 대기 (최대 10초)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ts.mu.RLock()
+		priceReady := ts.currentPrice > 0
+		ts.mu.RUnlock()
+		if priceReady || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	// 초기 진입 재실행
+	if err := ts.initialEntry(); err != nil {
+		log.Printf("❌ restart initialEntry failed: %v", err)
+		return
+	}
+	log.Printf("✅ Restarted successfully from initial entry.")
+}
+
+// ====== ⬆️ 자동 재시작 관련 로직 추가 끝 ⬆️ ======

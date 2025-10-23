@@ -185,10 +185,10 @@ func TestRealMarketOrderBuy(t *testing.T) {
 	time.Sleep(1 * time.Second)
 	
 	closeOrder, err := api.MarketOrder(OrderParams{
-		Symbol:     testSymbol,
-		Side:       "SELL",
-		Quantity:   quantity,
-		ReduceOnly: true,
+		Symbol:       testSymbol,
+		PositionSide: "LONG",
+		Side:         "SELL",
+		Quantity:     quantity,
 	})
 	if err != nil {
 		t.Logf("⚠️  포지션 정리 실패: %v", err)
@@ -238,11 +238,10 @@ func TestRealMarketOrderSell(t *testing.T) {
 	time.Sleep(1 * time.Second)
 	
 	closeOrder, err := api.MarketOrder(OrderParams{
-		Symbol:     testSymbol,
-		Side:       "BUY",
-		PositionSide: "LONG",
-		Quantity:   quantity,
-		ReduceOnly: true,
+		Symbol:       testSymbol,
+		PositionSide: "SHORT",
+		Side:         "BUY",
+		Quantity:     quantity,
 	})
 	if err != nil {
 		t.Logf("⚠️  포지션 정리 실패: %v", err)
@@ -287,12 +286,14 @@ func TestRealStopMarketOrder(t *testing.T) {
 	t.Logf("   스탑가: %.4f (-5%%)", stopPrice)
 	
 	stopOrder, err := api.StopMarketOrder(OrderParams{
-		Symbol:     testSymbol,
-		Side:       "SELL",
+		Symbol:       testSymbol,
 		PositionSide: "LONG",
-		Quantity:   quantity,
-		StopPrice:  stopPrice,
-		ReduceOnly: true,
+		Side:         "SELL",
+		Type:         "STOP_MARKET",
+		Quantity:     quantity,
+		StopPrice:    stopPrice,
+		ClosePosition: true,
+		WorkingType:  "MARK_PRICE",
 	})
 	if err != nil {
 		t.Fatalf("❌ 스탑 마켓 주문 실패: %v", err)
@@ -318,10 +319,10 @@ func TestRealStopMarketOrder(t *testing.T) {
 	time.Sleep(1 * time.Second)
 	
 	closeOrder, err := api.MarketOrder(OrderParams{
-		Symbol:     testSymbol,
-		Side:       "SELL",
-		Quantity:   quantity,
-		ReduceOnly: true,
+		Symbol:       testSymbol,
+		PositionSide: "LONG",
+		Side:         "SELL",
+		Quantity:     quantity,
 	})
 	if err != nil {
 		t.Logf("⚠️  포지션 정리 실패: %v", err)
@@ -342,9 +343,10 @@ func TestRealTPSL(t *testing.T) {
 	// 먼저 롱 포지션 진입
 	t.Logf("\n1️⃣  롱 포지션 진입 (시장가 매수)...")
 	entryOrder, err := api.MarketOrder(OrderParams{
-		Symbol:   testSymbol,
-		Side:     "BUY",
-		Quantity: quantity,
+		Symbol:       testSymbol,
+		PositionSide: "LONG",
+		Side:         "BUY",
+		Quantity:     quantity,
 	})
 	if err != nil {
 		t.Fatalf("❌ 진입 주문 실패: %v", err)
@@ -365,10 +367,13 @@ func TestRealTPSL(t *testing.T) {
 	t.Logf("   익절가: %.4f", tpPrice)
 	
 	tpOrder, err := api.SetTPSL(TPSLParams{
-		Symbol:    testSymbol,
-		Side:      "SELL",
-		StopPrice: tpPrice,
-		Quantity:  quantity,
+		Symbol:        testSymbol,
+		PositionSide:  "LONG",
+		Side:          "SELL",
+		Type:          "TAKE_PROFIT_MARKET",
+		StopPrice:     tpPrice,
+		ClosePosition: true,
+		WorkingType:   "MARK_PRICE",
 	})
 	if err != nil {
 		t.Fatalf("❌ TP 주문 실패: %v", err)
@@ -397,11 +402,14 @@ func TestRealTPSL(t *testing.T) {
 	t.Logf("   손절가: %.4f", slPrice)
 	
 	slOrder, err := api.StopMarketOrder(OrderParams{
-		Symbol:     testSymbol,
-		Side:       "SELL",
-		Quantity:   quantity,
-		StopPrice:  slPrice,
-		ReduceOnly: true,
+		Symbol:        testSymbol,
+		PositionSide:  "LONG",
+		Side:          "SELL",
+		Type:          "STOP_MARKET",
+		Quantity:      quantity,
+		StopPrice:     slPrice,
+		ClosePosition: true,
+		WorkingType:   "MARK_PRICE",
 	})
 	if err != nil {
 		t.Fatalf("❌ SL 주문 실패: %v", err)
@@ -418,10 +426,10 @@ func TestRealTPSL(t *testing.T) {
 	time.Sleep(1 * time.Second)
 	
 	closeOrder, err := api.MarketOrder(OrderParams{
-		Symbol:     testSymbol,
-		Side:       "SELL",
-		Quantity:   quantity,
-		ReduceOnly: true,
+		Symbol:       testSymbol,
+		PositionSide: "LONG",
+		Side:         "SELL",
+		Quantity:     quantity,
 	})
 	if err != nil {
 		t.Logf("⚠️  포지션 정리 실패: %v", err)
@@ -443,9 +451,10 @@ func TestRealCompleteScenario(t *testing.T) {
 	// 1. 시장가 매수 (롱 진입)
 	t.Logf("\n1️⃣  STEP 1: 시장가 매수 주문")
 	buyOrder, err := api.MarketOrder(OrderParams{
-		Symbol:   testSymbol,
-		Side:     "BUY",
-		Quantity: quantity,
+		Symbol:       testSymbol,
+		PositionSide: "LONG",
+		Side:         "BUY",
+		Quantity:     quantity,
 	})
 	if err != nil {
 		t.Fatalf("❌ 매수 주문 실패: %v", err)
@@ -463,10 +472,13 @@ func TestRealCompleteScenario(t *testing.T) {
 	
 	t.Logf("\n2️⃣  STEP 2: TP 설정 (+5%%)")
 	tpOrder, err := api.SetTPSL(TPSLParams{
-		Symbol:    testSymbol,
-		Side:      "SELL",
-		StopPrice: tpPrice,
-		Quantity:  quantity,
+		Symbol:        testSymbol,
+		PositionSide:  "LONG",
+		Side:          "SELL",
+		Type:          "TAKE_PROFIT_MARKET",
+		StopPrice:     tpPrice,
+		ClosePosition: true,
+		WorkingType:   "MARK_PRICE",
 	})
 	if err != nil {
 		t.Logf("⚠️  TP 설정 실패: %v", err)
@@ -483,11 +495,14 @@ func TestRealCompleteScenario(t *testing.T) {
 	
 	t.Logf("\n3️⃣  STEP 3: SL 설정 (-5%%)")
 	slOrder, err := api.StopMarketOrder(OrderParams{
-		Symbol:     testSymbol,
-		Side:       "SELL",
-		Quantity:   quantity,
-		StopPrice:  slPrice,
-		ReduceOnly: true,
+		Symbol:        testSymbol,
+		PositionSide:  "LONG",
+		Side:          "SELL",
+		Type:          "STOP_MARKET",
+		Quantity:      quantity,
+		StopPrice:     slPrice,
+		ClosePosition: true,
+		WorkingType:   "MARK_PRICE",
 	})
 	if err != nil {
 		t.Logf("⚠️  SL 설정 실패: %v", err)
@@ -500,10 +515,10 @@ func TestRealCompleteScenario(t *testing.T) {
 	// 4. 포지션 정리
 	t.Logf("\n4️⃣  STEP 4: 포지션 정리")
 	closeOrder, err := api.MarketOrder(OrderParams{
-		Symbol:     testSymbol,
-		Side:       "SELL",
-		Quantity:   quantity,
-		ReduceOnly: true,
+		Symbol:       testSymbol,
+		PositionSide: "LONG",
+		Side:         "SELL",
+		Quantity:     quantity,
 	})
 	if err != nil {
 		t.Logf("⚠️  포지션 정리 실패: %v", err)
