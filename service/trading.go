@@ -723,6 +723,18 @@ func (ts *TradingService) onConditionalEntryFilled(u OrderUpdate) {
 		log.Printf("❌ verifyAndEnsureTPSL after conditional fill failed: %v", err)
 	}
 
+	// ⭐⭐ 추가: 반대쪽 포지션(1회차)에도 TP/SL이 있는지 확인
+	// Hedge Mode에서는 LONG과 SHORT이 동시에 존재할 수 있음
+	oppositePositionSide := "LONG"
+	if newPositionSide == "LONG" {
+		oppositePositionSide = "SHORT"
+	}
+
+	log.Printf("🔍 Verifying TP/SL orders for opposite position %s (%s)...", ts.position.Symbol, oppositePositionSide)
+	if err := ts.verifyAndEnsureTPSLForSide(ts.position.Symbol, oppositePositionSide); err != nil {
+		log.Printf("❌ verifyAndEnsureTPSLForSide (opposite) failed: %v", err)
+	}
+
 	// 다음 회차 조건부 주문(다시 '반대 방향') 세팅
 	if err := ts.setNextEntry(ts.position); err != nil {
 		log.Printf("❌ setNextEntry after conditional fill failed: %v", err)
@@ -832,6 +844,93 @@ func (ts *TradingService) verifyAndEnsureTPSL(position *Position) error {
 	// 재설정 마커 업데이트
 	position.TPOrderID = fmt.Sprintf("tp-verify-%d", time.Now().UnixNano())
 	position.SLOrderID = fmt.Sprintf("sl-verify-%d", time.Now().UnixNano())
+
+	return nil
+}
+
+// verifyAndEnsureTPSLForSide: 특정 PositionSide의 TP/SL을 확인하고 없으면 재설정 (거래소 포지션 기반)
+func (ts *TradingService) verifyAndEnsureTPSLForSide(symbol string, positionSide string) error {
+	// 거래소에서 해당 PositionSide의 포지션 조회
+	posInfo, err := ts.api.GetPosition(symbol)
+	if err != nil {
+		return fmt.Errorf("get position info failed: %w", err)
+	}
+
+	// 해당 PositionSide의 포지션이 있는지 확인
+	var targetPosition *binance.PositionInfo
+	for i := range posInfo {
+		if posInfo[i].PositionSide == positionSide && math.Abs(posInfo[i].PositionAmt) > 0 {
+			targetPosition = &posInfo[i]
+			break
+		}
+	}
+
+	if targetPosition == nil {
+		log.Printf("   ℹ️ No open position for %s (%s). Skipping TP/SL check.", symbol, positionSide)
+		return nil
+	}
+
+	log.Printf("   🔍 Found open position: %s (%s), Qty=%.8f, EntryPrice=%.2f",
+		symbol, positionSide, math.Abs(targetPosition.PositionAmt), targetPosition.EntryPrice)
+
+	// 거래소에서 현재 미체결 주문 조회
+	openOrders, err := ts.api.GetOpenOrders(symbol)
+	if err != nil {
+		return fmt.Errorf("failed to get open orders: %w", err)
+	}
+
+	// TP/SL 주문 존재 여부 확인
+	hasTP := false
+	hasSL := false
+
+	for _, order := range openOrders {
+		if order.PositionSide != positionSide {
+			continue
+		}
+
+		if order.Type == "TAKE_PROFIT_MARKET" {
+			hasTP = true
+			log.Printf("   ✅ TP order found: OrderID=%s, StopPrice=%.2f", 
+				order.OrderID, order.StopPrice)
+		}
+
+		if order.Type == "STOP_MARKET" && (order.ClosePosition || order.ReduceOnly) {
+			hasSL = true
+			log.Printf("   ✅ SL order found: OrderID=%s, StopPrice=%.2f", 
+				order.OrderID, order.StopPrice)
+		}
+	}
+
+	// TP/SL이 모두 존재하면 OK
+	if hasTP && hasSL {
+		log.Printf("   ✅ Both TP and SL orders verified for %s (%s)", symbol, positionSide)
+		return nil
+	}
+
+	// 하나라도 없으면 재설정
+	if !hasTP {
+		log.Printf("   ⚠️  TP order NOT found for %s (%s)", symbol, positionSide)
+	}
+	if !hasSL {
+		log.Printf("   ⚠️  SL order NOT found for %s (%s)", symbol, positionSide)
+	}
+
+	log.Printf("   🔧 Re-setting TP/SL orders for %s (%s)...", symbol, positionSide)
+
+	// TP/SL 재설정을 위한 임시 Position 객체 생성
+	tempPosition := &Position{
+		Symbol:        symbol,
+		PositionSide:  positionSide,
+		TotalQuantity: math.Abs(targetPosition.PositionAmt),
+		AvgPrice:      targetPosition.EntryPrice,
+	}
+
+	// TP/SL 설정
+	if err := ts.setTPSL(tempPosition); err != nil {
+		return fmt.Errorf("failed to re-set TP/SL for %s (%s): %w", symbol, positionSide, err)
+	}
+
+	log.Printf("   ✅ TP/SL orders re-set successfully for %s (%s)", symbol, positionSide)
 
 	return nil
 }

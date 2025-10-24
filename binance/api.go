@@ -72,6 +72,16 @@ type OpenOrder struct {
 	UpdateTime    int64   `json:"updateTime"`
 }
 
+// PositionInfo 포지션 정보
+type PositionInfo struct {
+	Symbol        string  `json:"symbol"`
+	PositionAmt   float64 `json:"positionAmt,string"`   // 포지션 수량 (음수는 SHORT)
+	EntryPrice    float64 `json:"entryPrice,string"`    // 평균 진입가
+	UnrealizedPnL float64 `json:"unrealizedProfit,string"` // 미실현 손익
+	PositionSide  string  `json:"positionSide"`        // "LONG" or "SHORT"
+	Leverage      string  `json:"leverage"`            // 레버리지
+}
+
 // NewBinanceFuturesAPI 새로운 API 클라이언트 생성
 func NewBinanceFuturesAPI(apiKey, apiSecret string, testnet bool) *BinanceFuturesAPI {
 	baseURL := "https://fapi.binance.com"
@@ -354,6 +364,26 @@ func (b *BinanceFuturesAPI) GetOpenOrders(symbol string) ([]OpenOrder, error) {
 	}
 
 	return orders, nil
+}
+
+// GetPosition 심볼의 현재 포지션 정보 조회
+func (b *BinanceFuturesAPI) GetPosition(symbol string) ([]PositionInfo, error) {
+	params := url.Values{}
+	if symbol != "" {
+		params.Set("symbol", symbol)
+	}
+
+	body, err := b.doRequest("GET", "/fapi/v2/positionRisk", params, true)
+	if err != nil {
+		return nil, err
+	}
+
+	var positions []PositionInfo
+	if err := json.Unmarshal(body, &positions); err != nil {
+		return nil, err
+	}
+
+	return positions, nil
 }
 
 // CancelAllOpenOrders 심볼의 모든 미체결 주문 취소
