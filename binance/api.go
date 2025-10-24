@@ -364,3 +364,13 @@ func (b *BinanceFuturesAPI) CancelAllOpenOrders(symbol string) error {
 	_, err := b.doRequest("DELETE", "/fapi/v1/allOpenOrders", params, true)
 	return err
 }
+
+// CancelOrder 특정 주문 ID를 취소
+func (b *BinanceFuturesAPI) CancelOrder(symbol string, orderID string) error {
+	params := url.Values{}
+	params.Set("symbol", symbol)
+	params.Set("orderId", orderID)
+
+	_, err := b.doRequest("DELETE", "/fapi/v1/order", params, true)
+	return err
+}

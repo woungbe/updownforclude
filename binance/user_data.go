@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"strconv"
 )
 
 // UserBalance 유저 잔고 정보
@@ -219,40 +218,14 @@ func (b *BinanceFuturesAPI) GetSymbolLeverage(symbol string) (*UserLeverage, err
 	return nil, fmt.Errorf("symbol not found: %s", symbol)
 }
 
-// CancelOrder 주문 취소
-func (b *BinanceFuturesAPI) CancelOrder(symbol string, orderId int64) error {
-	params := url.Values{}
-	params.Set("symbol", symbol)
-	params.Set("orderId", strconv.FormatInt(orderId, 10))
-	
-	_, err := b.doRequest("DELETE", "/fapi/v1/order", params, true)
-	return err
-}
-
-// CancelAllOpenOrders 특정 심볼의 모든 미체결 주문 취소
-// func (b *BinanceFuturesAPI) CancelAllOpenOrders(symbol string) error {
+// // CancelOrder 주문 취소
+// func (b *BinanceFuturesAPI) CancelOrder(symbol string, orderId string) error {
 // 	params := url.Values{}
 // 	params.Set("symbol", symbol)
+// 	params.Set("orderId", strconv.FormatInt(orderId, 10))
 	
-// 	_, err := b.doRequest("DELETE", "/fapi/v1/allOpenOrders", params, true)
+// 	_, err := b.doRequest("DELETE", "/fapi/v1/order", params, true)
 // 	return err
-// }
-
-// GetAccountInfo 계정 정보 조회 (잔고 + 포지션 통합)
-// func (b *BinanceFuturesAPI) GetAccountInfo() (map[string]interface{}, error) {
-// 	params := url.Values{}
-	
-// 	body, err := b.doRequest("GET", "/fapi/v2/account", params, true)
-// 	if err != nil {
-// 		return nil, err
-// 	}
-	
-// 	var account map[string]interface{}
-// 	if err := json.Unmarshal(body, &account); err != nil {
-// 		return nil, err
-// 	}
-	
-// 	return account, nil
 // }
 
 // HasOpenPosition 특정 심볼에 열린 포지션이 있는지 확인

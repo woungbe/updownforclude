@@ -269,7 +269,7 @@ func TestRealGetOpenOrders(t *testing.T) {
 	} else {
 		for i, order := range orders {
 			t.Logf("   🎯 Order %d:", i+1)
-			t.Logf("      ID: %d", order.OrderID)
+			t.Logf("      ID: %s", order.OrderID)
 			t.Logf("      Type: %s | Side: %s", order.Type, order.Side)
 			t.Logf("      Position Side: %s", order.PositionSide)
 			t.Logf("      Price: %.4f | Qty: %.8f", order.Price, order.OrigQty)

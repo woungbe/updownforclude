@@ -33,6 +33,7 @@ type TradeData struct {
 // ===== 추가: 주문 업데이트 이벤트(선물 ORDER_TRADE_UPDATE) =====
 type WSOrderUpdate struct {
 	Symbol        string  // 심볼
+	OrderID       int64   // 주문 ID
 	Side          string  // "BUY" | "SELL"
 	PositionSide  string  // "LONG" | "SHORT"
 	OrderType     string  // "MARKET" | "LIMIT" | "STOP_MARKET" | ...
@@ -313,6 +314,7 @@ func (ws *BinanceWebSocket) handleUserMessage(message []byte) {
 
 	// 필요한 필드 파싱
 	symbol, _ := o["s"].(string)           // 심볼
+	orderIDF, _ := o["i"].(float64)        // 주문 ID (JSON은 모두 float64로 온다)
 	side, _ := o["S"].(string)             // "BUY" | "SELL"
 	positionSide, _ := o["ps"].(string)    // "LONG" | "SHORT"
 	orderType, _ := o["o"].(string)        // "STOP_MARKET" 등
@@ -326,6 +328,7 @@ func (ws *BinanceWebSocket) handleUserMessage(message []byte) {
 
 	update := WSOrderUpdate{
 		Symbol:        symbol,
+		OrderID:       int64(orderIDF),
 		Side:          side,
 		PositionSide:  positionSide,
 		OrderType:     orderType,

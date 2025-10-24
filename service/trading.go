@@ -429,7 +429,7 @@ func (ts *TradingService) setNextEntry(position *Position) error {
 		return nil
 	}
 
-	// 이 포지션에 TP/SL 이 없다면 우선 세팅
+	// 이 포지션에 TP/SL 이 없다면 우선 세팅 (로컬 체크는 빠르게 패스하고, 실제 거래소는 verifyAndEnsureTPSL에서 확인)
 	if err := ts.ensureTPSL(position); err != nil {
 		log.Printf("❌ ensureTPSL failed: %v", err)
 		// 정책상 여기서 return err 해도 됨. 현재는 경고만 남기고 계속.
@@ -600,19 +600,66 @@ func (ts *TradingService) handleOrderUpdate(u OrderUpdate) {
 		return
 	}
 
+	// 🔍 모든 주문 업데이트 로깅 (디버깅용)
+	log.Printf("📨 Order Update Received:")
+	log.Printf("   Symbol: %s", u.Symbol)
+	log.Printf("   OrderID: %d", u.OrderID)
+	log.Printf("   Type: %s", u.OrderType)
+	log.Printf("   Status: %s", u.Status)
+	log.Printf("   Side: %s", u.Side)
+	log.Printf("   PositionSide: %s", u.PositionSide)
+	log.Printf("   ClosePosition: %v", u.ClosePosition)
+	log.Printf("   AvgPrice: %.2f", u.AvgPrice)
+	log.Printf("   ExecutedQty: %.8f", u.ExecutedQty)
+	log.Println()
+
 	// ① 조건부 진입(STOP_MARKET) 주문 체결 → 반대 포지션 신규 진입
 	if u.OrderType == "STOP_MARKET" && u.Status == "FILLED" && !u.ClosePosition {
+		log.Printf("🎯 [ENTRY] Conditional entry triggered!")
+		log.Printf("   Type: %s", u.OrderType)
+		log.Printf("   Position: %s (%s)", u.PositionSide, u.Side)
+		log.Printf("   Price: %.2f", u.AvgPrice)
+		log.Printf("   Quantity: %.8f", u.ExecutedQty)
+		log.Println()
 		ts.onConditionalEntryFilled(u)
 		return
 	}
 
-	// ② TP/SL(ClosePosition=true) 체결 → 포지션 종료 후 정리/재시작 시도
-	if (u.OrderType == "TAKE_PROFIT_MARKET" || u.OrderType == "STOP_MARKET") &&
-		u.Status == "FILLED" && u.ClosePosition {
+	// ② TP(익절) 체결 → 포지션 종료
+	if u.OrderType == "TAKE_PROFIT_MARKET" && u.Status == "FILLED" && u.ClosePosition {
+		log.Printf("🎉 [TAKE PROFIT] TP order executed!")
+		log.Printf("   Position Closed: %s (%s)", u.PositionSide, u.Side)
+		log.Printf("   Exit Price: %.2f", u.AvgPrice)
+		log.Printf("   Quantity: %.8f", u.ExecutedQty)
+		log.Printf("   OrderID: %d", u.OrderID)
+		log.Println()
 		ts.onPositionClosed(u.PositionSide)
 		// 정리 후 자동 재시작 시도 (비동기)
 		go ts.tryRestartIfFlat()
 		return
+	}
+
+	// ③ SL(손절) 체결 → 포지션 종료
+	if u.OrderType == "STOP_MARKET" && u.Status == "FILLED" && u.ClosePosition {
+		log.Printf("🛑 [STOP LOSS] SL order executed!")
+		log.Printf("   Position Closed: %s (%s)", u.PositionSide, u.Side)
+		log.Printf("   Exit Price: %.2f", u.AvgPrice)
+		log.Printf("   Quantity: %.8f", u.ExecutedQty)
+		log.Printf("   OrderID: %d", u.OrderID)
+		log.Println()
+		ts.onPositionClosed(u.PositionSide)
+		// 정리 후 자동 재시작 시도 (비동기)
+		go ts.tryRestartIfFlat()
+		return
+	}
+
+	// ④ 기타 주문 상태 (NEW, CANCELED 등)
+	if u.Status == "NEW" {
+		log.Printf("📝 [NEW ORDER] %s order placed", u.OrderType)
+	} else if u.Status == "CANCELED" {
+		log.Printf("❌ [CANCELED] %s order cancelled", u.OrderType)
+	} else if u.Status == "EXPIRED" {
+		log.Printf("⏰ [EXPIRED] %s order expired", u.OrderType)
 	}
 }
 
@@ -806,11 +853,18 @@ func (ts *TradingService) onPositionClosed(closedSide string) {
 		log.Printf("❌ liquidateOppositeIfAny failed: %v", err)
 	}
 
-	// 2) 남아 있는 미체결 모두 취소
-	if err := ts.cancelAllOpenOrders(symbol); err != nil {
-		log.Printf("❌ cancelAllOpenOrders failed: %v", err)
+	// 2) 남아 있는 미체결 모두 취소 (TP/SL 포함)
+	log.Printf("🗑️  Cancelling all open orders (including TP/SL)...")
+	if err := ts.cancelAllOpenOrdersWithRetry(symbol); err != nil {
+		log.Printf("❌ cancelAllOpenOrdersWithRetry failed: %v", err)
 	} else {
 		log.Printf("✅ All open orders cancelled for %s", symbol)
+	}
+
+	// 3) 조건부 주문 취소 확인 (검증)
+	time.Sleep(500 * time.Millisecond) // 취소 반영 대기
+	if err := ts.verifyAllOrdersCancelled(symbol); err != nil {
+		log.Printf("⚠️  Some orders may still remain: %v", err)
 	}
 }
 
@@ -959,3 +1013,46 @@ func (ts *TradingService) tryRestartIfFlat() {
 }
 
 // ====== ⬆️ 자동 재시작 관련 로직 추가 끝 ⬆️ ======
+
+// cancelAllOpenOrdersWithRetry 모든 미체결 주문 취소 (재시도 포함)
+func (ts *TradingService) cancelAllOpenOrdersWithRetry(symbol string) error {
+	maxRetries := 3
+	for i := 0; i < maxRetries; i++ {
+		if err := ts.api.CancelAllOpenOrders(symbol); err != nil {
+			log.Printf("⚠️  Retry %d/%d: CancelAllOpenOrders failed: %v", i+1, maxRetries, err)
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("failed to cancel all orders after %d retries", maxRetries)
+}
+
+// verifyAllOrdersCancelled 모든 주문이 취소되었는지 확인
+func (ts *TradingService) verifyAllOrdersCancelled(symbol string) error {
+	openOrders, err := ts.api.GetOpenOrders(symbol)
+	if err != nil {
+		return fmt.Errorf("get open orders failed: %w", err)
+	}
+
+	if len(openOrders) == 0 {
+		log.Printf("✅ Verified: No open orders remaining for %s", symbol)
+		return nil
+	}
+
+	// 남아있는 주문 로깅 및 강제 취소 시도
+	log.Printf("⚠️  Found %d remaining orders:", len(openOrders))
+	for _, order := range openOrders {
+		log.Printf("   - OrderID: %s, Type: %s, Side: %s, PositionSide: %s, StopPrice: %.2f",
+			order.OrderID, order.Type, order.Side, order.PositionSide, order.StopPrice)
+
+		// 각 주문 개별 취소 시도
+		if err := ts.api.CancelOrder(symbol, order.OrderID); err != nil {
+			log.Printf("❌ Failed to cancel order %s: %v", order.OrderID, err)
+		} else {
+			log.Printf("✅ Cancelled order %s", order.OrderID)
+		}
+	}
+
+	return fmt.Errorf("%d orders were still open after cancellation", len(openOrders))
+}

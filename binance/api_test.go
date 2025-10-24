@@ -525,3 +525,20 @@ func TestLeverageValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestCancelAllOpenOrders CancelAllOpenOrders 함수 테스트
+func TestCancelOrder(t *testing.T) {
+	config, err := config.LoadConfig()
+
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	api := NewBinanceFuturesAPI(config.BinanceAPIKey, config.BinanceAPISecret, config.BinanceTestnet)
+
+	// 테스트 실행
+	err = api.CancelAllOpenOrders("XRPUSDT")
+	if err != nil {
+		t.Errorf("Expected no error, got %v", err)
+	}
+}
+
