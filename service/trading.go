@@ -424,8 +424,12 @@ func (ts *TradingService) setTPSL(position *Position) error {
 
 // setNextEntry 다음 회차 진입 조건부 주문 설정 (반대 방향, Hedge Mode)
 func (ts *TradingService) setNextEntry(position *Position) error {
+	log.Printf("📌 [DEBUG] setNextEntry called: Count=%d, MaxPositions=%d", 
+		position.Count, ts.config.Strategy.MaxPositions)
+	
 	if position.Count >= ts.config.Strategy.MaxPositions {
-		log.Println("⚠️  Max positions reached, no next entry")
+		log.Printf("⚠️  Max positions reached (%d/%d), no next entry", 
+			position.Count, ts.config.Strategy.MaxPositions)
 		return nil
 	}
 
@@ -437,6 +441,8 @@ func (ts *TradingService) setNextEntry(position *Position) error {
 
 	cfg := ts.config.Strategy
 	nextCount := position.Count + 1
+
+	log.Printf("📌 [DEBUG] Next entry will be Round %d/%d", nextCount, cfg.MaxPositions)
 
 	// 현재 포지션의 평균 진입가 기준
 	currentEntryPrice := position.AvgPrice
@@ -560,14 +566,15 @@ func (ts *TradingService) printPositionStatus(currentPrice float64, position *Po
 		tpPrice = position.AvgPrice * (1 - cfg.TakeProfitPct/100)
 		slPrice = position.AvgPrice * (1 + cfg.StopLossPct/100)
 	}
+	
 
-	log.Printf("📊 Position Status [Round %d/%d] - %s Position",
-		position.Count, cfg.MaxPositions, position.PositionSide)
-	log.Printf("   Side: %s", position.Side)
-	log.Printf("   Quantity: %.8f", position.TotalQuantity)
-	log.Printf("   Avg Entry: %.2f USDT", position.AvgPrice)
-	log.Printf("   Current Price: %.2f USDT", currentPrice)
-	log.Printf("   Total Margin: %.2f USDT", position.TotalInvestment)
+	// log.Printf("📊 Position Status [Round %d/%d] - %s Position",
+	// 	position.Count, cfg.MaxPositions, position.PositionSide)
+	// log.Printf("   Side: %s", position.Side)
+	// log.Printf("   Quantity: %.8f", position.TotalQuantity)
+	// log.Printf("   Avg Entry: %.2f USDT", position.AvgPrice)
+	// log.Printf("   Current Price: %.2f USDT", currentPrice)
+	// log.Printf("   Total Margin: %.2f USDT", position.TotalInvestment)
 	log.Printf("   PnL: %.2f USDT (%.2f%%)", pnl, pnlPct)
 	log.Printf("   TP Target: %.2f USDT", tpPrice)
 	log.Printf("   SL Target: %.2f USDT", slPrice)
@@ -613,16 +620,32 @@ func (ts *TradingService) handleOrderUpdate(u OrderUpdate) {
 	log.Printf("   ExecutedQty: %.8f", u.ExecutedQty)
 	log.Println()
 
-	// ① 조건부 진입(STOP_MARKET) 주문 체결 → 반대 포지션 신규 진입
-	if u.OrderType == "STOP_MARKET" && u.Status == "FILLED" && !u.ClosePosition {
-		log.Printf("🎯 [ENTRY] Conditional entry triggered!")
-		log.Printf("   Type: %s", u.OrderType)
-		log.Printf("   Position: %s (%s)", u.PositionSide, u.Side)
-		log.Printf("   Price: %.2f", u.AvgPrice)
-		log.Printf("   Quantity: %.8f", u.ExecutedQty)
-		log.Println()
-		ts.onConditionalEntryFilled(u)
-		return
+	// ① 조건부 진입(STOP_MARKET 또는 MARKET) 주문 체결 → 반대 포지션 신규 진입
+	// STOP_MARKET이 트리거되면 MARKET 주문으로 변환됨
+	// 주의: initialEntry는 MARKET이지만 position이 nil이므로 여기서 걸리지 않음
+	if u.Status == "FILLED" && !u.ClosePosition {
+		// 포지션이 있는 경우에만 처리 (초기 진입은 제외)
+		ts.mu.RLock()
+		currentPosition := ts.position
+		ts.mu.RUnlock()
+
+		if currentPosition != nil {
+			// 조건부 진입은 현재 포지션과 **반대 방향**이어야 함
+			// 같은 방향이면 initialEntry의 체결 이벤트이므로 무시
+			if u.PositionSide != currentPosition.PositionSide {
+				// MARKET 또는 STOP_MARKET이고 ClosePosition=false면 조건부 진입
+				if u.OrderType == "MARKET" || u.OrderType == "STOP_MARKET" {
+					log.Printf("🎯 [ENTRY] Conditional entry triggered!")
+					log.Printf("   Type: %s", u.OrderType)
+					log.Printf("   Position: %s (%s)", u.PositionSide, u.Side)
+					log.Printf("   Price: %.2f", u.AvgPrice)
+					log.Printf("   Quantity: %.8f", u.ExecutedQty)
+					log.Println()
+					ts.onConditionalEntryFilled(u)
+					return
+				}
+			}
+		}
 	}
 
 	// ② TP(익절) 체결 → 포지션 종료
@@ -697,7 +720,9 @@ func (ts *TradingService) onConditionalEntryFilled(u OrderUpdate) {
 		Time:       time.Now(),
 	})
 
-	// 단일 포지션 슬롯을 "이번에 체결된 포지션"으로 스위치 (간단 구현)
+	// 새 진입 포지션 정보 업데이트
+	// 주의: Hedge Mode에서는 LONG과 SHORT이 동시 존재하지만,
+	// 로컬에서는 가장 최근 진입한 포지션만 추적 (다음 조건부 주문 방향 결정용)
 	ts.position = &Position{
 		Symbol:          ts.config.Strategy.Symbol,
 		Side:            filledSide,
@@ -725,14 +750,18 @@ func (ts *TradingService) onConditionalEntryFilled(u OrderUpdate) {
 
 	// ⭐⭐ 추가: 반대쪽 포지션(1회차)에도 TP/SL이 있는지 확인
 	// Hedge Mode에서는 LONG과 SHORT이 동시에 존재할 수 있음
+	// 단, 방금 설정한 포지션은 제외
 	oppositePositionSide := "LONG"
 	if newPositionSide == "LONG" {
 		oppositePositionSide = "SHORT"
 	}
 
-	log.Printf("🔍 Verifying TP/SL orders for opposite position %s (%s)...", ts.position.Symbol, oppositePositionSide)
-	if err := ts.verifyAndEnsureTPSLForSide(ts.position.Symbol, oppositePositionSide); err != nil {
-		log.Printf("❌ verifyAndEnsureTPSLForSide (opposite) failed: %v", err)
+	// 방금 설정한 포지션이 아닌 경우에만 확인
+	if oppositePositionSide != newPositionSide {
+		log.Printf("🔍 Verifying TP/SL orders for opposite position %s (%s)...", ts.position.Symbol, oppositePositionSide)
+		if err := ts.verifyAndEnsureTPSLForSide(ts.position.Symbol, oppositePositionSide); err != nil {
+			log.Printf("❌ verifyAndEnsureTPSLForSide (opposite) failed: %v", err)
+		}
 	}
 
 	// 다음 회차 조건부 주문(다시 '반대 방향') 세팅
@@ -806,14 +835,14 @@ func (ts *TradingService) verifyAndEnsureTPSL(position *Position) error {
 		// TAKE_PROFIT_MARKET 주문 확인
 		if order.Type == "TAKE_PROFIT_MARKET" {
 			hasTP = true
-			log.Printf("   ✅ TP order found: OrderID=%s, StopPrice=%.2f", 
+			log.Printf("   ✅ TP order found: OrderID=%d, StopPrice=%.2f", 
 				order.OrderID, order.StopPrice)
 		}
 
 		// STOP_MARKET 주문 중 청산 주문만 확인 (ClosePosition=true or ReduceOnly=true)
 		if order.Type == "STOP_MARKET" && (order.ClosePosition || order.ReduceOnly) {
 			hasSL = true
-			log.Printf("   ✅ SL order found: OrderID=%s, StopPrice=%.2f", 
+			log.Printf("   ✅ SL order found: OrderID=%d, StopPrice=%.2f", 
 				order.OrderID, order.StopPrice)
 		}
 	}
@@ -857,10 +886,10 @@ func (ts *TradingService) verifyAndEnsureTPSLForSide(symbol string, positionSide
 	}
 
 	// 해당 PositionSide의 포지션이 있는지 확인
-	var targetPosition *binance.PositionInfo
+	var targetPosition *binance.UserPosition
 	for i := range posInfo {
 		if posInfo[i].PositionSide == positionSide && math.Abs(posInfo[i].PositionAmt) > 0 {
-			targetPosition = &posInfo[i]
+			targetPosition = posInfo[i]
 			break
 		}
 	}
@@ -890,13 +919,13 @@ func (ts *TradingService) verifyAndEnsureTPSLForSide(symbol string, positionSide
 
 		if order.Type == "TAKE_PROFIT_MARKET" {
 			hasTP = true
-			log.Printf("   ✅ TP order found: OrderID=%s, StopPrice=%.2f", 
+			log.Printf("   ✅ TP order found: OrderID=%d, StopPrice=%.2f", 
 				order.OrderID, order.StopPrice)
 		}
 
 		if order.Type == "STOP_MARKET" && (order.ClosePosition || order.ReduceOnly) {
 			hasSL = true
-			log.Printf("   ✅ SL order found: OrderID=%s, StopPrice=%.2f", 
+			log.Printf("   ✅ SL order found: OrderID=%d, StopPrice=%.2f", 
 				order.OrderID, order.StopPrice)
 		}
 	}
@@ -1142,14 +1171,15 @@ func (ts *TradingService) verifyAllOrdersCancelled(symbol string) error {
 	// 남아있는 주문 로깅 및 강제 취소 시도
 	log.Printf("⚠️  Found %d remaining orders:", len(openOrders))
 	for _, order := range openOrders {
-		log.Printf("   - OrderID: %s, Type: %s, Side: %s, PositionSide: %s, StopPrice: %.2f",
+		log.Printf("   - OrderID: %d, Type: %s, Side: %s, PositionSide: %s, StopPrice: %.2f",
 			order.OrderID, order.Type, order.Side, order.PositionSide, order.StopPrice)
 
 		// 각 주문 개별 취소 시도
-		if err := ts.api.CancelOrder(symbol, order.OrderID); err != nil {
-			log.Printf("❌ Failed to cancel order %s: %v", order.OrderID, err)
+		orderIDStr := fmt.Sprintf("%d", order.OrderID)
+		if err := ts.api.CancelOrder(symbol, orderIDStr); err != nil {
+			log.Printf("❌ Failed to cancel order %d: %v", order.OrderID, err)
 		} else {
-			log.Printf("✅ Cancelled order %s", order.OrderID)
+			log.Printf("✅ Cancelled order %d", order.OrderID)
 		}
 	}
 

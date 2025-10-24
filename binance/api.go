@@ -56,7 +56,7 @@ type TPSLParams struct {
 
 // OpenOrder 미체결 주문 정보
 type OpenOrder struct {
-	OrderID       string  `json:"orderId"`
+	OrderID       int64   `json:"orderId"`
 	Symbol        string  `json:"symbol"`
 	Status        string  `json:"status"`
 	Side          string  `json:"side"`
@@ -366,25 +366,25 @@ func (b *BinanceFuturesAPI) GetOpenOrders(symbol string) ([]OpenOrder, error) {
 	return orders, nil
 }
 
-// GetPosition 심볼의 현재 포지션 정보 조회
-func (b *BinanceFuturesAPI) GetPosition(symbol string) ([]PositionInfo, error) {
-	params := url.Values{}
-	if symbol != "" {
-		params.Set("symbol", symbol)
-	}
+// // GetPosition 심볼의 현재 포지션 정보 조회
+// func (b *BinanceFuturesAPI) GetPosition(symbol string) ([]PositionInfo, error) {
+// 	params := url.Values{}
+// 	if symbol != "" {
+// 		params.Set("symbol", symbol)
+// 	}
 
-	body, err := b.doRequest("GET", "/fapi/v2/positionRisk", params, true)
-	if err != nil {
-		return nil, err
-	}
+// 	body, err := b.doRequest("GET", "/fapi/v2/positionRisk", params, true)
+// 	if err != nil {
+// 		return nil, err
+// 	}
 
-	var positions []PositionInfo
-	if err := json.Unmarshal(body, &positions); err != nil {
-		return nil, err
-	}
+// 	var positions []PositionInfo
+// 	if err := json.Unmarshal(body, &positions); err != nil {
+// 		return nil, err
+// 	}
 
-	return positions, nil
-}
+// 	return positions, nil
+// }
 
 // CancelAllOpenOrders 심볼의 모든 미체결 주문 취소
 func (b *BinanceFuturesAPI) CancelAllOpenOrders(symbol string) error {
