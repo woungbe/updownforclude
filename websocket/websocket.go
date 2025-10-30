@@ -318,6 +318,7 @@ func (ws *BinanceWebSocket) handleUserMessage(message []byte) {
 	side, _ := o["S"].(string)             // "BUY" | "SELL"
 	positionSide, _ := o["ps"].(string)    // "LONG" | "SHORT"
 	orderType, _ := o["o"].(string)        // "STOP_MARKET" 등
+	orderTypes, _ := o["ot"].(string)      // "STOP_MARKET" 등
 	status, _ := o["X"].(string)           // "NEW" | "FILLED" ...
 	closePos, _ := o["cp"].(bool)          // ClosePosition
 	apStr, _ := o["ap"].(string)           // 평균 체결가
@@ -325,6 +326,11 @@ func (ws *BinanceWebSocket) handleUserMessage(message []byte) {
 
 	ap, _ := strconv.ParseFloat(apStr, 64)
 	z, _ := strconv.ParseFloat(zStr, 64)
+
+	if orderType == "MARKET" && orderTypes == "STOP_MARKET" || orderTypes == "TAKE_PROFIT_MARKET" {
+		orderType = orderTypes
+	}
+
 
 	update := WSOrderUpdate{
 		Symbol:        symbol,

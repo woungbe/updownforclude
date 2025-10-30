@@ -152,7 +152,7 @@ func (b *BinanceFuturesAPI) GetPositions() ([]UserPosition, error) {
 	return positions, nil
 }
 
-// GetPosition 특정 심볼의 포지션 조회
+// GetPosition 특정 심볼의 포지션 조회 (포지션이 없어도 에러가 아님)
 func (b *BinanceFuturesAPI) GetPosition(symbol string) ([]*UserPosition, error) {
 	positions, err := b.GetPositions()
 	if err != nil {
@@ -161,16 +161,13 @@ func (b *BinanceFuturesAPI) GetPosition(symbol string) ([]*UserPosition, error) 
 
 	var matchingPositions []*UserPosition
 	for _, position := range positions {
-		if position.Symbol == symbol && position.PositionAmt != 0 {
+		if position.Symbol == symbol {
 			pos := position // 루프 변수 주소 이슈 방지
 			matchingPositions = append(matchingPositions, &pos)
 		}
 	}
 
-	if len(matchingPositions) == 0 {
-		return nil, fmt.Errorf("no open position found for symbol: %s", symbol)
-	}
-
+	// 빈 슬라이스를 반환 (에러 아님 - 포지션이 없을 수 있음)
 	return matchingPositions, nil
 }
 
@@ -230,45 +227,54 @@ func (b *BinanceFuturesAPI) GetSymbolLeverage(symbol string) (*UserLeverage, err
 
 // HasOpenPosition 특정 심볼에 열린 포지션이 있는지 확인
 func (b *BinanceFuturesAPI) HasOpenPosition(symbol string) (bool, error) {
-	position, err := b.GetPosition(symbol)
+	positions, err := b.GetPosition(symbol)
 	if err != nil {
-		if err.Error() == fmt.Sprintf("no open position found for symbol: %s", symbol) {
-			return false, nil
-		}
 		return false, err
 	}
 	
-	return len(position) > 0, nil
+	// 실제로 포지션 수량이 0이 아닌 것만 카운트
+	for _, pos := range positions {
+		if pos.PositionAmt != 0 {
+			return true, nil
+		}
+	}
+	
+	return false, nil
 }
 
 // GetPositionSummary 포지션 요약 정보 (간단한 출력용)
 func (b *BinanceFuturesAPI) GetPositionSummary(symbol string) (string, error) {
-	position, err := b.GetPosition(symbol)
+	positions, err := b.GetPosition(symbol)
 	if err != nil {
 		return "", err
 	}
 	
-	pnl := position[0].UnRealizedProfit
+	if len(positions) == 0 {
+		return "", fmt.Errorf("no position found for symbol: %s", symbol)
+	}
+	
+	position := positions[0]
+	pnl := position.UnRealizedProfit
 	pnlPct := 0.0
-	if position[0].EntryPrice != 0 {
-		pnlPct = (pnl / (position[0].EntryPrice * position[0].PositionAmt)) * 100
+	if position.EntryPrice != 0 && position.PositionAmt != 0 {
+		pnlPct = (pnl / (position.EntryPrice * position.PositionAmt)) * 100
 	}
 	
 	side := "LONG"
-	if position[0].PositionAmt < 0 {
+	if position.PositionAmt < 0 {
 		side = "SHORT"
 	}
 	
 	summary := fmt.Sprintf(
 		"Symbol: %s | Side: %s | Amount: %.8f | Entry: %.4f | Mark: %.4f | PnL: %.2f USDT (%.2f%%) | Leverage: %dx",
-		position[0].Symbol,
+		position.Symbol,
 		side,
-		position[0].PositionAmt,
-		position[0].EntryPrice,
-		position[0].MarkPrice,
+		position.PositionAmt,
+		position.EntryPrice,
+		position.MarkPrice,
 		pnl,
 		pnlPct,
-		position[0].Leverage,
+		position.Leverage,
 	)
 	
 	return summary, nil

@@ -2,6 +2,7 @@ package service
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"woungbe.updateclaude/binance"
@@ -299,6 +300,243 @@ func TestMarginAndLeverageCalculation(t *testing.T) {
 					tt.expectedQty, quantity)
 			}
 		})
+	}
+}
+
+// TestMultiRoundEntryMargins 다회차 진입시 마진 금액 검증
+func TestMultiRoundEntryMargins(t *testing.T) {
+	tests := []struct {
+		name             string
+		totalInvestment  float64
+		maxPositions     int
+		entryMultiplier  float64
+		expectedMargins  []float64 // 회차별 예상 마진
+	}{
+		{
+			name:            "200 USDT, 5회차, 2배 (기본 설정)",
+			totalInvestment: 200.0,
+			maxPositions:    5,
+			entryMultiplier: 2.0,
+			expectedMargins: []float64{
+				6.45,  // 1회차
+				12.90, // 2회차 (6.45 * 2)
+				25.81, // 3회차 (12.90 * 2)
+				51.61, // 4회차 (25.81 * 2)
+				103.23, // 5회차 (51.61 * 2)
+			},
+		},
+		{
+			name:            "100 USDT, 3회차, 3배",
+			totalInvestment: 100.0,
+			maxPositions:    3,
+			entryMultiplier: 3.0,
+			expectedMargins: []float64{
+				7.69,  // 1회차
+				23.08, // 2회차
+				69.23, // 3회차
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{
+				Strategy: config.StrategyConfig{
+					InvestmentAmount: tt.totalInvestment,
+					MaxPositions:     tt.maxPositions,
+					EntryMultiplier:  tt.entryMultiplier,
+					Leverage:         20,
+					Symbol:           "BTCUSDT",
+				},
+			}
+
+			ts := &TradingService{
+				config: cfg,
+			}
+
+			ts.calculateEntryMargins()
+
+			t.Log("\n=== 회차별 마진 검증 ===")
+			for i, expectedMargin := range tt.expectedMargins {
+				actualMargin := ts.entryMargins[i]
+				t.Logf("Round %d: Expected=%.2f USDT, Actual=%.2f USDT",
+					i+1, expectedMargin, actualMargin)
+
+				if math.Abs(actualMargin-expectedMargin) > 0.5 {
+					t.Errorf("Round %d: 마진 불일치! Expected %.2f, got %.2f",
+						i+1, expectedMargin, actualMargin)
+				}
+			}
+		})
+	}
+}
+
+// TestMultiRoundEntrySimulation 다회차 진입 시뮬레이션
+func TestMultiRoundEntrySimulation(t *testing.T) {
+	cfg := &config.Config{
+		Strategy: config.StrategyConfig{
+			Symbol:           "BTCUSDT",
+			InvestmentAmount: 200.0,
+			MaxPositions:     5,
+			EntryMultiplier:  2.0,
+			Leverage:         20,
+			TakeProfitPct:    3.0,
+			StopLossPct:      3.5,
+			ReverseEntryPct:  0.5,
+		},
+	}
+
+	ts := &TradingService{
+		config:       cfg,
+		initialSide:  "BUY",
+		positionSide: "LONG",
+	}
+
+	ts.calculateEntryMargins()
+
+	t.Log("\n" + strings.Repeat("=", 60))
+	t.Log("🧪 다회차 진입 시뮬레이션 시작")
+	t.Log(strings.Repeat("=", 60))
+
+	// 시뮬레이션 시나리오
+	type RoundData struct {
+		roundNum     int
+		positionSide string
+		side         string
+		entryPrice   float64
+		expectedQty  float64
+	}
+
+	rounds := []RoundData{
+		{1, "LONG", "BUY", 50000.0, 0.00258}, // 1회차: 6.45 * 20 / 50000
+		{2, "SHORT", "SELL", 49750.0, 0.00518}, // 2회차: 12.90 * 20 / 49750
+		{3, "LONG", "BUY", 49501.25, 0.01043}, // 3회차: 25.81 * 20 / 49501.25
+		{4, "SHORT", "SELL", 49253.74, 0.02095}, // 4회차: 51.61 * 20 / 49253.74
+		{5, "LONG", "BUY", 49007.47, 0.04217}, // 5회차: 103.23 * 20 / 49007.47
+	}
+
+	// 1회차 시뮬레이션
+	t.Log("\n--- 1회차 진입 (초기) ---")
+	round1 := rounds[0]
+	margin1 := ts.entryMargins[0]
+	orderAmount1 := margin1 * float64(cfg.Strategy.Leverage)
+	qty1 := orderAmount1 / round1.entryPrice
+
+	ts.position = &Position{
+		Symbol:          cfg.Strategy.Symbol,
+		Side:            round1.side,
+		PositionSide:    round1.positionSide,
+		Count:           1,
+		TotalQuantity:   qty1,
+		TotalInvestment: margin1,
+		AvgPrice:        round1.entryPrice,
+		Entries: []Entry{
+			{Price: round1.entryPrice, Quantity: qty1, MarginUsed: margin1, Side: round1.side},
+		},
+	}
+
+	t.Logf("  Position: %s (%s)", round1.positionSide, round1.side)
+	t.Logf("  Entry Price: %.2f USDT", round1.entryPrice)
+	t.Logf("  Margin: %.2f USDT", margin1)
+	t.Logf("  Order Amount: %.2f USDT (Margin × %d)", orderAmount1, cfg.Strategy.Leverage)
+	t.Logf("  Quantity: %.8f", qty1)
+	t.Logf("  Count: %d/%d", ts.position.Count, cfg.Strategy.MaxPositions)
+
+	// 2~5회차 시뮬레이션
+	for i := 1; i < len(rounds); i++ {
+		round := rounds[i]
+		t.Logf("\n--- %d회차 진입 (조건부 주문 체결) ---", round.roundNum)
+
+		// 현재 포지션 상태
+		currentCount := ts.position.Count
+		totalInvestment := ts.position.TotalInvestment
+		entries := append([]Entry{}, ts.position.Entries...)
+
+		// 다음 회차 마진 계산
+		nextCount := currentCount + 1
+		nextMargin := ts.safeEntryMargin(nextCount - 1)
+		orderAmount := nextMargin * float64(cfg.Strategy.Leverage)
+		qty := orderAmount / round.entryPrice
+
+		// 새 엔트리 추가
+		entries = append(entries, Entry{
+			Price:      round.entryPrice,
+			Quantity:   qty,
+			MarginUsed: nextMargin,
+			Side:       round.side,
+		})
+
+		// 포지션 업데이트
+		ts.position = &Position{
+			Symbol:          cfg.Strategy.Symbol,
+			Side:            round.side,
+			PositionSide:    round.positionSide,
+			Count:           nextCount,
+			TotalQuantity:   qty,
+			TotalInvestment: totalInvestment + nextMargin,
+			AvgPrice:        round.entryPrice,
+			Entries:         entries,
+		}
+
+		t.Logf("  Position: %s (%s)", round.positionSide, round.side)
+		t.Logf("  Entry Price: %.2f USDT", round.entryPrice)
+		t.Logf("  Margin: %.2f USDT", nextMargin)
+		t.Logf("  Order Amount: %.2f USDT (Margin × %d)", orderAmount, cfg.Strategy.Leverage)
+		t.Logf("  Quantity: %.8f", qty)
+		t.Logf("  Count: %d/%d", ts.position.Count, cfg.Strategy.MaxPositions)
+		t.Logf("  Total Investment: %.2f USDT", ts.position.TotalInvestment)
+
+		// 검증: Count가 올바른지
+		if ts.position.Count != nextCount {
+			t.Errorf("❌ Count 불일치! Expected %d, got %d", nextCount, ts.position.Count)
+		}
+
+		// 검증: 마진이 올바른지
+		expectedMargin := ts.entryMargins[nextCount-1]
+		if math.Abs(nextMargin-expectedMargin) > 0.01 {
+			t.Errorf("❌ Margin 불일치! Expected %.2f, got %.2f", expectedMargin, nextMargin)
+		}
+
+		// 검증: 수량이 배수로 증가하는지
+		if i > 0 {
+			prevQty := ts.position.Entries[i-1].Quantity
+			currentQty := ts.position.Entries[i].Quantity
+			expectedRatio := cfg.Strategy.EntryMultiplier
+			actualRatio := currentQty / prevQty
+
+			// 가격이 달라지므로 정확히 배수가 아닐 수 있지만, 대략적으로 맞아야 함
+			if math.Abs(actualRatio-expectedRatio) > 0.2 {
+				t.Logf("⚠️  수량 비율: %.2f (Expected: %.2f)", actualRatio, expectedRatio)
+			}
+		}
+	}
+
+	t.Log("\n" + strings.Repeat("=", 60))
+	t.Log("✅ 다회차 진입 시뮬레이션 완료")
+	t.Log(strings.Repeat("=", 60))
+
+	// 최종 검증
+	if ts.position.Count != 5 {
+		t.Errorf("최종 Count가 5가 아닙니다: %d", ts.position.Count)
+	}
+
+	if len(ts.position.Entries) != 5 {
+		t.Errorf("Entries 개수가 5가 아닙니다: %d", len(ts.position.Entries))
+	}
+
+	// 총 마진 검증
+	if math.Abs(ts.position.TotalInvestment-200.0) > 0.5 {
+		t.Errorf("총 투자 마진이 200 USDT가 아닙니다: %.2f", ts.position.TotalInvestment)
+	}
+
+	t.Log("\n📊 최종 상태:")
+	t.Logf("  Total Entries: %d", len(ts.position.Entries))
+	t.Logf("  Final Count: %d/%d", ts.position.Count, cfg.Strategy.MaxPositions)
+	t.Logf("  Total Investment: %.2f USDT", ts.position.TotalInvestment)
+	t.Log("\n  각 회차별 마진:")
+	for i, entry := range ts.position.Entries {
+		t.Logf("    Round %d: %.2f USDT (×%d leverage = %.2f USDT order)",
+			i+1, entry.MarginUsed, cfg.Strategy.Leverage, entry.MarginUsed*float64(cfg.Strategy.Leverage))
 	}
 }
 

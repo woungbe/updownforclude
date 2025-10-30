@@ -17,13 +17,39 @@ func main() {
 	fmt.Println("🚀 Starting Trading Bot...")
 	fmt.Println()
 	
-	// 초기 진입 방향 선택
+	// 설정 로드
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		log.Fatalf("Failed to load config: %v", err)
+	}
+	
+	scanner := bufio.NewScanner(os.Stdin)
+	
+	// 강제 정리 옵션
+	fmt.Println("⚠️  Do you want to FORCE CLEANUP all positions and orders first?")
+	fmt.Println("  (This will close all open positions and cancel all orders)")
+	fmt.Print("\nForce cleanup? (y/n, default: n): ")
+	
+	scanner.Scan()
+	cleanupChoice := strings.ToLower(strings.TrimSpace(scanner.Text()))
+	
+	// 초기화시에 있으면 정리하는 구문인데.. 없어도 될듯? 
+	if cleanupChoice == "y" || cleanupChoice == "yes" {
+		fmt.Println("\n🚨 Starting Force Cleanup...")
+		tempService := service.NewTradingService(cfg, "BUY")
+		if err := tempService.ForceCleanupAll(); err != nil {
+			log.Printf("⚠️  Force cleanup failed: %v", err)
+		}
+		fmt.Println("\n✅ Cleanup completed. Starting fresh...")
+		fmt.Println()
+	}
+	
+	// 초기 진입 방향 선택n
 	fmt.Println("Select initial entry direction:")
 	fmt.Println("  1. LONG (BUY)")
 	fmt.Println("  2. SHORT (SELL)")
 	fmt.Print("\nEnter choice (1 or 2): ")
 	
-	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Scan()
 	choice := strings.TrimSpace(scanner.Text())
 	
@@ -33,12 +59,6 @@ func main() {
 	}
 	
 	fmt.Printf("\n✅ Selected: %s position\n\n", initialSide)
-	
-	// 설정 로드
-	cfg, err := config.LoadConfig()
-	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
-	}
 	
 	// 트레이딩 서비스 생성
 	tradingService := service.NewTradingService(cfg, initialSide)

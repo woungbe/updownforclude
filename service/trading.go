@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -203,6 +204,120 @@ func (ts *TradingService) Stop() {
 	ts.ws.Close()
 
 	log.Println("Trading service stopped")
+}
+
+// ForceCleanupAll 강제로 모든 포지션과 주문 정리 (프로그램 시작 시 또는 긴급 상황)
+func (ts *TradingService) ForceCleanupAll() error {
+	symbol := ts.config.Strategy.Symbol
+
+	log.Println("")
+	log.Println("=" + strings.Repeat("=", 60))
+	log.Println("🚨 FORCE CLEANUP: Closing all positions and orders")
+	log.Println("=" + strings.Repeat("=", 60))
+
+	// 1단계: 모든 미체결 주문 취소
+	log.Println("📋 [Step 1/3] Cancelling all open orders...")
+	if err := ts.cancelAllOpenOrdersWithRetry(symbol); err != nil {
+		log.Printf("⚠️  Warning: Failed to cancel orders: %v", err)
+	} else {
+		log.Println("✅ All orders cancelled")
+	}
+
+	time.Sleep(500 * time.Millisecond)
+
+	// 2단계: 모든 포지션 조회 및 청산
+	log.Println("📋 [Step 2/3] Checking and closing all positions...")
+	positions, err := ts.api.GetPosition(symbol)
+	if err != nil {
+		return fmt.Errorf("failed to get positions: %w", err)
+	}
+
+	hasPositions := false
+	for _, pos := range positions {
+		if math.Abs(pos.PositionAmt) > 0 {
+			hasPositions = true
+			log.Printf("🔍 Found open position: %s (PositionSide=%s, Amt=%.8f)",
+				pos.Symbol, pos.PositionSide, pos.PositionAmt)
+
+			// 청산을 위한 Side 결정
+			side := "SELL"
+			if pos.PositionSide == "SHORT" {
+				side = "BUY"
+			}
+
+			qty := math.Abs(pos.PositionAmt)
+			log.Printf("🔻 Closing position: %s %s %.8f (reduceOnly)",
+				pos.PositionSide, side, qty)
+
+			_, err := ts.api.MarketOrder(binance.OrderParams{
+				Symbol:       symbol,
+				PositionSide: pos.PositionSide,
+				Side:         side,
+				Quantity:     qty,
+				ReduceOnly:   true,
+			})
+			if err != nil {
+				log.Printf("❌ Failed to close %s position: %v", pos.PositionSide, err)
+			} else {
+				log.Printf("✅ %s position closed", pos.PositionSide)
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+
+	if !hasPositions {
+		log.Println("ℹ️  No open positions found")
+	}
+
+	// 3단계: 최종 검증
+	time.Sleep(1 * time.Second)
+	log.Println("📋 [Step 3/3] Final verification...")
+
+	// 포지션 재확인
+	positions, err = ts.api.GetPosition(symbol)
+	if err != nil {
+		return fmt.Errorf("failed to verify positions: %w", err)
+	}
+
+	remainingPositions := 0
+	for _, pos := range positions {
+		if math.Abs(pos.PositionAmt) > 0 {
+			remainingPositions++
+			log.Printf("⚠️  Position still exists: %s (%.8f)",
+				pos.PositionSide, pos.PositionAmt)
+		}
+	}
+
+	// 주문 재확인
+	openOrders, err := ts.api.GetOpenOrders(symbol)
+	if err != nil {
+		return fmt.Errorf("failed to verify orders: %w", err)
+	}
+
+	if len(openOrders) > 0 {
+		log.Printf("⚠️  %d orders still open:", len(openOrders))
+		for _, order := range openOrders {
+			log.Printf("   - OrderID: %d, Type: %s, Side: %s, PositionSide: %s",
+				order.OrderID, order.Type, order.Side, order.PositionSide)
+		}
+	}
+
+	// 로컬 상태 초기화
+	ts.mu.Lock()
+	ts.position = nil
+	ts.mu.Unlock()
+
+	log.Println("")
+	if remainingPositions == 0 && len(openOrders) == 0 {
+		log.Println("✅ CLEANUP COMPLETE: All positions and orders cleared")
+	} else {
+		log.Printf("⚠️  CLEANUP FINISHED: %d positions, %d orders remaining",
+			remainingPositions, len(openOrders))
+	}
+	log.Println("="+ strings.Repeat("=", 60))
+	log.Println("")
+
+	return nil
 }
 
 // handlePriceUpdate 가격 업데이트 처리
@@ -430,6 +545,7 @@ func (ts *TradingService) setNextEntry(position *Position) error {
 	if position.Count >= ts.config.Strategy.MaxPositions {
 		log.Printf("⚠️  Max positions reached (%d/%d), no next entry", 
 			position.Count, ts.config.Strategy.MaxPositions)
+		// 6회차 이후에 처리하는 방식 등록해야됨 !!
 		return nil
 	}
 
@@ -448,18 +564,16 @@ func (ts *TradingService) setNextEntry(position *Position) error {
 	currentEntryPrice := position.AvgPrice
 
 	// 반대 포지션 방향 (Hedge Mode)
+	nextPositionSide := OtherSide(position.PositionSide)
 	var nextSide string
-	var nextPositionSide string
 	var entryPrice float64
 
 	if position.PositionSide == "LONG" {
 		// LONG 포지션 -> 가격 하락시 SHORT 진입
-		nextPositionSide = "SHORT"
 		nextSide = "SELL" // SHORT 진입은 SELL
 		entryPrice = currentEntryPrice * (1 - cfg.ReverseEntryPct/100)
 	} else { // SHORT
 		// SHORT 포지션 -> 가격 상승시 LONG 진입
-		nextPositionSide = "LONG"
 		nextSide = "BUY" // LONG 진입은 BUY
 		entryPrice = currentEntryPrice * (1 + cfg.ReverseEntryPct/100)
 	}
@@ -623,7 +737,7 @@ func (ts *TradingService) handleOrderUpdate(u OrderUpdate) {
 	// ① 조건부 진입(STOP_MARKET 또는 MARKET) 주문 체결 → 반대 포지션 신규 진입
 	// STOP_MARKET이 트리거되면 MARKET 주문으로 변환됨
 	// 주의: initialEntry는 MARKET이지만 position이 nil이므로 여기서 걸리지 않음
-	if u.Status == "FILLED" && !u.ClosePosition {
+	if u.OrderType == "MARKET" && u.Status == "FILLED" && !u.ClosePosition {
 		// 포지션이 있는 경우에만 처리 (초기 진입은 제외)
 		ts.mu.RLock()
 		currentPosition := ts.position
@@ -648,7 +762,7 @@ func (ts *TradingService) handleOrderUpdate(u OrderUpdate) {
 		}
 	}
 
-	// ② TP(익절) 체결 → 포지션 종료
+	// ② TP(익절) 체결 → 포지션 종료 + STOP_MARKET 조건부 주문 포함 모든 주문 취소
 	if u.OrderType == "TAKE_PROFIT_MARKET" && u.Status == "FILLED" && u.ClosePosition {
 		log.Printf("🎉 [TAKE PROFIT] TP order executed!")
 		log.Printf("   Position Closed: %s (%s)", u.PositionSide, u.Side)
@@ -656,13 +770,15 @@ func (ts *TradingService) handleOrderUpdate(u OrderUpdate) {
 		log.Printf("   Quantity: %.8f", u.ExecutedQty)
 		log.Printf("   OrderID: %d", u.OrderID)
 		log.Println()
+		// 모든 주문 정리 (STOP_MARKET 조건부 주문 포함)
 		ts.onPositionClosed(u.PositionSide)
+
 		// 정리 후 자동 재시작 시도 (비동기)
 		go ts.tryRestartIfFlat()
 		return
 	}
 
-	// ③ SL(손절) 체결 → 포지션 종료
+	// ③ SL(손절) 체결 → 포지션 종료 + STOP_MARKET 조건부 주문 포함 모든 주문 취소
 	if u.OrderType == "STOP_MARKET" && u.Status == "FILLED" && u.ClosePosition {
 		log.Printf("🛑 [STOP LOSS] SL order executed!")
 		log.Printf("   Position Closed: %s (%s)", u.PositionSide, u.Side)
@@ -670,6 +786,7 @@ func (ts *TradingService) handleOrderUpdate(u OrderUpdate) {
 		log.Printf("   Quantity: %.8f", u.ExecutedQty)
 		log.Printf("   OrderID: %d", u.OrderID)
 		log.Println()
+		// 모든 주문 정리 (STOP_MARKET 조건부 주문 포함)
 		ts.onPositionClosed(u.PositionSide)
 		// 정리 후 자동 재시작 시도 (비동기)
 		go ts.tryRestartIfFlat()
@@ -707,9 +824,10 @@ func (ts *TradingService) onConditionalEntryFilled(u OrderUpdate) {
 		entries = append(entries, ts.position.Entries...)
 	}
 
-	// 다음 회차 인덱스
-	nextIndex := currentCount // 0-based (0:1회차, 1:2회차…)
-	nextMargin := ts.safeEntryMargin(nextIndex)
+	// 다음 회차 Count (1-based)
+	nextCount := currentCount + 1
+	// 배열 인덱스는 0-based이므로 nextCount - 1
+	nextMargin := ts.safeEntryMargin(nextCount - 1)
 
 	// 새 진입 엔트리 추가
 	entries = append(entries, Entry{
@@ -727,15 +845,15 @@ func (ts *TradingService) onConditionalEntryFilled(u OrderUpdate) {
 		Symbol:          ts.config.Strategy.Symbol,
 		Side:            filledSide,
 		PositionSide:    newPositionSide,
-		Count:           currentCount + 1,
+		Count:           nextCount,
 		TotalQuantity:   filledQty,
 		TotalInvestment: totalInvestment + nextMargin,
 		AvgPrice:        filledPrice,
 		Entries:         entries,
 	}
 
-	log.Printf("✅ STOP_MARKET filled → Opened %s (%s) at %.8f, qty=%.8f",
-		filledSide, newPositionSide, filledPrice, filledQty)
+	log.Printf("✅ [Round %d/%d] STOP_MARKET filled → Opened %s (%s) at %.8f, qty=%.8f, margin=%.2f USDT",
+		nextCount, ts.config.Strategy.MaxPositions, filledSide, newPositionSide, filledPrice, filledQty, nextMargin)
 
 	// ⭐ 포지션 진입 직후 약간의 대기 (거래소 동기화 시간)
 	ts.mu.Unlock()
@@ -751,10 +869,7 @@ func (ts *TradingService) onConditionalEntryFilled(u OrderUpdate) {
 	// ⭐⭐ 추가: 반대쪽 포지션(1회차)에도 TP/SL이 있는지 확인
 	// Hedge Mode에서는 LONG과 SHORT이 동시에 존재할 수 있음
 	// 단, 방금 설정한 포지션은 제외
-	oppositePositionSide := "LONG"
-	if newPositionSide == "LONG" {
-		oppositePositionSide = "SHORT"
-	}
+	oppositePositionSide := OtherSide(newPositionSide)
 
 	// 방금 설정한 포지션이 아닌 경우에만 확인
 	if oppositePositionSide != newPositionSide {
@@ -966,55 +1081,82 @@ func (ts *TradingService) verifyAndEnsureTPSLForSide(symbol string, positionSide
 
 // 포지션 종료 후 정리 로직(반대 포지션 청산 + 미체결 취소)
 func (ts *TradingService) onPositionClosed(closedSide string) {
+	// ⭐ 먼저 로컬 상태를 즉시 비워서 checkPositionStatus가 멈추도록 함
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
-
 	symbol := ts.config.Strategy.Symbol
-
+	ts.position = nil
+	ts.mu.Unlock()
+	
 	log.Printf("🧹 Position closed detected: %s (%s). Running cleanup...", symbol, closedSide)
 
-	// 로컬 상태 비움
-	ts.position = nil
+	// 약간의 지연 (거래소 상태 동기화 대기)
+	time.Sleep(500 * time.Millisecond)
 
-	// 1) 반대쪽 포지션이 있는지 검사 후 있으면 강제 청산
-	if err := ts.liquidateOppositeIfAny(symbol, closedSide); err != nil {
-		log.Printf("❌ liquidateOppositeIfAny failed: %v", err)
-	}
-
-	// 2) 남아 있는 미체결 모두 취소 (TP/SL 포함)
-	log.Printf("🗑️  Cancelling all open orders (including TP/SL)...")
+	// 1) 먼저 모든 미체결 주문 취소 (TP/SL, STOP_MARKET 조건부 주문 모두 포함)
+	log.Printf("🗑️  [Step 1/4] Cancelling all open orders (including STOP_MARKET conditional orders)...")
 	if err := ts.cancelAllOpenOrdersWithRetry(symbol); err != nil {
 		log.Printf("❌ cancelAllOpenOrdersWithRetry failed: %v", err)
 	} else {
 		log.Printf("✅ All open orders cancelled for %s", symbol)
 	}
 
-	// 3) 조건부 주문 취소 확인 (검증)
-	time.Sleep(500 * time.Millisecond) // 취소 반영 대기
+	// 2) 주문 취소 반영 대기
+	time.Sleep(1000 * time.Millisecond)
+
+	// 3) 반대쪽 포지션이 있는지 검사 후 있으면 강제 청산
+	log.Printf("🔍 [Step 2/4] Checking for opposite position...")
+	if err := ts.liquidateOppositeIfAny(symbol, closedSide); err != nil {
+		log.Printf("❌ liquidateOppositeIfAny failed: %v", err)
+	}
+
+	// 4) 반대 포지션 청산 반영 대기
+	time.Sleep(800 * time.Millisecond)
+
+	// 5) 모든 주문 다시 한번 강제 취소 (STOP_MARKET 조건부 주문 확실히 제거)
+	log.Printf("🗑️  [Step 3/4] Re-cancelling all remaining orders (ensuring STOP_MARKET removal)...")
+	if err := ts.cancelAllOpenOrdersWithRetry(symbol); err != nil {
+		log.Printf("❌ Second cancelAllOpenOrdersWithRetry failed: %v", err)
+	}
+
+	// 6) 최종 검증
+	time.Sleep(500 * time.Millisecond)
+	log.Printf("🔍 [Step 4/4] Final verification of open orders...")
 	if err := ts.verifyAllOrdersCancelled(symbol); err != nil {
 		log.Printf("⚠️  Some orders may still remain: %v", err)
+		// 마지막 강제 취소 시도 (개별 주문 취소)
+		log.Printf("🗑️  Attempting final cleanup with individual order cancellation...")
+		if err := ts.forceCancelRemainingOrders(symbol); err != nil {
+			log.Printf("❌ forceCancelRemainingOrders failed: %v", err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		
+		// 최종 재검증
+		log.Printf("🔍 Final re-verification...")
+		if err := ts.verifyAllOrdersCancelled(symbol); err != nil {
+			log.Printf("⚠️  WARNING: Some orders STILL remain after all cleanup attempts: %v", err)
+		}
 	}
+	
+	log.Printf("✅ Cleanup completed for %s", symbol)
 }
 
 // 반대 사이드 포지션이 남아 있으면 마켓 reduceOnly로 청산
 func (ts *TradingService) liquidateOppositeIfAny(symbol, closedSide string) error {
 	// closedSide: "LONG" 또는 "SHORT"
-	opp := "LONG"
-	if closedSide == "LONG" {
-		opp = "SHORT"
-	}
+	opp := OtherSide(closedSide)
 
 	// --- 거래소에서 현재 포지션 수량 조회 ---
-	posInfo, err := ts.api.GetPosition(symbol) // 구현체에 맞게 수정
+	posInfo, err := ts.api.GetPosition(symbol)
 	if err != nil {
 		return fmt.Errorf("get position info failed: %w", err)
 	}
 
-	// opp 사이드 보유 수량 확인
+	// opp 사이드 보유 수량 확인 (PositionAmt != 0인 것만)
 	var oppQty float64
 	for _, pos := range posInfo {
-		if pos.PositionSide == opp {
+		if pos.PositionSide == opp && math.Abs(pos.PositionAmt) > 0 {
 			oppQty = math.Abs(pos.PositionAmt)
+			log.Printf("🔍 Found opposite position: %s with qty=%.8f", opp, oppQty)
 			break
 		}
 	}
@@ -1031,14 +1173,14 @@ func (ts *TradingService) liquidateOppositeIfAny(symbol, closedSide string) erro
 		side = "BUY"
 	}
 
-	// 마켓 reduceOnly로 청산 (OrderParams에 ReduceOnly가 없으면 추가)
+	// 마켓 reduceOnly로 청산
 	log.Printf("🔻 Liquidating opposite side: %s qty=%.8f by %s MARKET reduceOnly", opp, oppQty, side)
 	_, err = ts.api.MarketOrder(binance.OrderParams{
 		Symbol:       symbol,
 		PositionSide: opp,    // "LONG" or "SHORT"
 		Side:         side,   // "SELL" or "BUY"
 		Quantity:     oppQty, // 전량
-		ReduceOnly:   true,   // 래퍼 필드에 맞게 조정
+		ReduceOnly:   true,
 	})
 	if err != nil {
 		return fmt.Errorf("opposite liquidation failed: %w", err)
@@ -1066,11 +1208,25 @@ func (ts *TradingService) isCompletelyFlat() (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("get position failed: %w", err)
 	}
+	
+	// hasPosition := false
 	for _, p := range posInfo {
 		if math.Abs(p.PositionAmt) > 0 {
-			return false, nil
+			log.Printf("⚠️  Position still exists: %s PositionSide=%s, Amt=%.8f", 
+				p.Symbol, p.PositionSide, p.PositionAmt)
+			// hasPosition = true
+			// 포지션을 정리합니다. 
+			if err := ts.liquidateOppositeIfAny(symbol, p.PositionSide); err != nil {
+				log.Printf("❌ liquidateOppositeIfAny failed: %v", err)
+			}else{
+				log.Printf("✅ Opposite side liquidated")
+			}
 		}
 	}
+
+	// if hasPosition {		
+	// 	return false, nil
+	// }
 
 	// 2) 미체결 주문 확인 (0)
 	openOrders, err := ts.api.GetOpenOrders(symbol)
@@ -1078,9 +1234,15 @@ func (ts *TradingService) isCompletelyFlat() (bool, error) {
 		return false, fmt.Errorf("get open orders failed: %w", err)
 	}
 	if len(openOrders) > 0 {
+		log.Printf("⚠️  %d open orders still exist:", len(openOrders))
+		for _, order := range openOrders {
+			log.Printf("   - OrderID: %d, Type: %s, Side: %s, PositionSide: %s",
+				order.OrderID, order.Type, order.Side, order.PositionSide)
+		}
 		return false, nil
 	}
 
+	log.Printf("✅ Completely flat: No positions and no open orders")
 	return true, nil
 }
 
@@ -1100,17 +1262,37 @@ func (ts *TradingService) tryRestartIfFlat() {
 		ts.mu.Unlock()
 	}()
 
-	// 약간의 지연 후 점검 (거래소 상태 동기화 대기)
-	time.Sleep(800 * time.Millisecond)
+	log.Printf("🔍 Checking if ready to restart...")
 
-	ok, err := ts.isCompletelyFlat()
-	if err != nil {
-		log.Printf("❌ isCompletelyFlat error: %v", err)
-		return
-	}
-	if !ok {
-		log.Printf("⏸️ Not flat yet, skip restart.")
-		return
+	// 초기 지연 (거래소 상태 동기화 대기)
+	time.Sleep(1500 * time.Millisecond)
+
+	// 최대 5번 시도 (총 10초)
+	maxRetries := 5
+	for i := 0; i < maxRetries; i++ {
+		if i > 0 {
+			log.Printf("🔄 Retry %d/%d checking if flat...", i+1, maxRetries)
+			time.Sleep(2 * time.Second)
+		}
+
+		ok, err := ts.isCompletelyFlat()
+		if err != nil {
+			log.Printf("❌ isCompletelyFlat error: %v", err)
+			if i == maxRetries-1 {
+				return
+			}
+			continue
+		}
+		
+		if ok {
+			log.Printf("✅ Confirmed flat! Proceeding with restart...")
+			break
+		}
+		
+		if i == maxRetries-1 {
+			log.Printf("⏸️ Not completely flat after %d checks, skip restart.", maxRetries)
+			return
+		}
 	}
 
 	log.Printf("🔁 All clear (flat). Restarting from scratch...")
@@ -1119,6 +1301,14 @@ func (ts *TradingService) tryRestartIfFlat() {
 	ts.mu.Lock()
 	ts.position = nil
 	ts.mu.Unlock()
+
+	log.Printf("🔁 All clear (flat). Restarting from scratch...")
+	// 모든 미체결 정리 
+	if err := ts.forceCancelRemainingOrders(ts.config.Strategy.Symbol); err != nil {
+		log.Printf("❌ forceCancelRemainingOrders failed: %v", err)
+	}else{
+		log.Printf("✅ All open orders cancelled")
+	}
 
 	// 가격이 준비될 때까지 대기 (최대 10초)
 	deadline := time.Now().Add(10 * time.Second)
@@ -1168,20 +1358,55 @@ func (ts *TradingService) verifyAllOrdersCancelled(symbol string) error {
 		return nil
 	}
 
-	// 남아있는 주문 로깅 및 강제 취소 시도
+	// 남아있는 주문 로깅
 	log.Printf("⚠️  Found %d remaining orders:", len(openOrders))
 	for _, order := range openOrders {
 		log.Printf("   - OrderID: %d, Type: %s, Side: %s, PositionSide: %s, StopPrice: %.2f",
 			order.OrderID, order.Type, order.Side, order.PositionSide, order.StopPrice)
-
-		// 각 주문 개별 취소 시도
-		orderIDStr := fmt.Sprintf("%d", order.OrderID)
-		if err := ts.api.CancelOrder(symbol, orderIDStr); err != nil {
-			log.Printf("❌ Failed to cancel order %d: %v", order.OrderID, err)
-		} else {
-			log.Printf("✅ Cancelled order %d", order.OrderID)
-		}
 	}
 
 	return fmt.Errorf("%d orders were still open after cancellation", len(openOrders))
+}
+
+// forceCancelRemainingOrders 남아있는 주문을 개별적으로 강제 취소
+func (ts *TradingService) forceCancelRemainingOrders(symbol string) error {
+	openOrders, err := ts.api.GetOpenOrders(symbol)
+	if err != nil {
+		return fmt.Errorf("get open orders failed: %w", err)
+	}
+
+	if len(openOrders) == 0 {
+		log.Printf("✅ No orders to cancel")
+		return nil
+	}
+
+	log.Printf("🔨 Force cancelling %d remaining orders individually...", len(openOrders))
+	
+	cancelledCount := 0
+	failedCount := 0
+
+	for _, order := range openOrders {
+		orderIDStr := fmt.Sprintf("%d", order.OrderID)
+		log.Printf("   Cancelling Order %d (Type: %s, PositionSide: %s)...", 
+			order.OrderID, order.Type, order.PositionSide)
+		
+		if err := ts.api.CancelOrder(symbol, orderIDStr); err != nil {
+			log.Printf("   ❌ Failed to cancel order %d: %v", order.OrderID, err)
+			failedCount++
+		} else {
+			log.Printf("   ✅ Cancelled order %d", order.OrderID)
+			cancelledCount++
+		}
+		
+		// API 호출 제한 방지
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	log.Printf("📊 Cancellation result: %d cancelled, %d failed", cancelledCount, failedCount)
+
+	if failedCount > 0 {
+		return fmt.Errorf("%d orders failed to cancel", failedCount)
+	}
+
+	return nil
 }
